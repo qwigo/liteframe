@@ -488,3 +488,66 @@ func (s *pendingLinkStore) put(accountID, userID, sessionID, iss, sub string) {
 		ExpiresAt: s.clock.Now().Add(OAuthFlowTTL),
 	}
 }
+
+func (s *pendingLinkStore) take(sessionID string) (pendingLink, bool) {
+	if s == nil {
+		return pendingLink{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.items[sessionID]
+	if !ok {
+		return pendingLink{}, false
+	}
+	delete(s.items, sessionID)
+	if !p.ExpiresAt.IsZero() && !s.clock.Now().Before(p.ExpiresAt) {
+		return pendingLink{}, false
+	}
+	return p, true
+}
+
+// LinkHandler is POST /oauth/link. Hosts must wrap it with RequireLogin
+// and RequireRecentAuth. It links a provider identity verified in this
+// browser (pending from callback) to the current session user.
+func (o *OAuth) LinkHandler() http.Handler {
+	return http.HandlerFunc(o.serveLink)
+}
+
+func (o *OAuth) serveLink(w http.ResponseWriter, r *http.Request) {
+	setAuthCacheHeaders(w)
+	if o == nil || o.auth == nil || o.identity == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	claims, ok := ClaimsFromContext(r.Context())
+	sess, okSess := SessionFromContext(r.Context())
+	if !ok || !okSess || claims == nil || sess == nil {
+		writeUnauthenticated(w, r, false)
+		return
+	}
+	pending, ok := o.pending.take(claims.SessionID)
+	if !ok {
+		o.failCallback(w, r, OAuthFailedMessage, "no pending identity")
+		return
+	}
+	if pending.AccountID != claims.AccountID || pending.UserID != claims.UserID ||
+		pending.AccountID != sess.AccountID || pending.UserID != sess.UserID {
+		o.failCallback(w, r, OAuthFailedMessage, "pending identity session mismatch")
+		return
+	}
+	if err := o.identity.Link(r.Context(), claims.AccountID, claims.UserID, pending.Iss, pending.Sub); err != nil {
+		o.failCallback(w, r, OAuthFailedMessage, "link identity")
+		return
+	}
+	o.auth.notify(r, NotifyProviderLinked, claims.AccountID, claims.UserID)
+	next := "/"
+	if err := r.ParseForm(); err == nil {
+		next = SafeNext(r.FormValue("next"))
+	}
+	http.Redirect(w, r, next, http.StatusSeeOther)
+}

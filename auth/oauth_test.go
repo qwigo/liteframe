@@ -18,6 +18,7 @@ type oauthEnv struct {
 	a     *Authenticator
 	store *MemoryStore
 	ids   *MemoryIdentity
+	inv   *MemoryInvitationStore
 	flows *MemoryFlowStore
 	fake  *fakeOIDC
 	oauth *OAuth
@@ -33,6 +34,7 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 	fake := newFakeOIDC(t, "test-client-id")
 	fake.clock = clock
 	ids := NewMemoryIdentity()
+	inv := NewMemoryInvitationStore(clock)
 	flows := NewMemoryFlowStore(clock)
 	o, err := NewOAuth(context.Background(), a, OAuthConfig{
 		PublicBase: "https://example.test",
@@ -49,10 +51,11 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 				TenantID:     "11111111-1111-1111-1111-111111111111",
 			},
 		},
-		Identity:   ids,
-		Flows:      flows,
-		Clock:      clock,
-		HTTPClient: fake.Client(),
+		Identity:    ids,
+		Invitations: inv,
+		Flows:       flows,
+		Clock:       clock,
+		HTTPClient:  fake.Client(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -60,8 +63,9 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 	mux := http.NewServeMux()
 	mux.Handle("GET /oauth/{provider}/start", o.StartHandler())
 	mux.Handle("GET /oauth/{provider}/callback", o.CallbackHandler())
+	mux.Handle("POST /oauth/link", a.RequireLogin(a.RequireRecentAuth(0, o.LinkHandler())))
 	return &oauthEnv{
-		t: t, a: a, store: store, ids: ids, flows: flows,
+		t: t, a: a, store: store, ids: ids, inv: inv, flows: flows,
 		fake: fake, oauth: o, clock: clock, mux: mux,
 	}
 }
@@ -419,6 +423,104 @@ func TestOAuthSessionHasNoProviderTokenFields(t *testing.T) {
 				t.Errorf("Session has provider-token-like field %s", st.Field(i).Name)
 			}
 		}
+	}
+}
+
+func TestOAuthAnonymousCallbackDoesNotCreateUser(t *testing.T) {
+	e := newOAuthEnv(t)
+	e.fake.setSubject("brand-new-sub")
+	rec := e.finishOAuth("google", "")
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	if loc.Path != "/login" || loc.Query().Get("error") != OAuthNotLinkedMessage {
+		t.Fatalf("Location = %q", rec.Header().Get("Location"))
+	}
+	_, _, err := e.ids.Find(context.Background(), e.fake.Issuer(), "brand-new-sub")
+	if !errors.Is(err, ErrIdentityNotLinked) {
+		t.Fatalf("Find after anonymous callback = %v, want not linked", err)
+	}
+}
+
+func TestOAuthLinkRecentAuth(t *testing.T) {
+	e := newOAuthEnv(t)
+	_, token := issueSession(t, e.a, e.store, "acct_1", "user_1")
+	e.fake.setSubject("link-sub")
+	sessCookie := &http.Cookie{Name: SessionCookieName, Value: token}
+	cb := e.finishOAuth("google", "", sessCookie)
+	if cb.Code != http.StatusSeeOther {
+		t.Fatalf("callback status = %d", cb.Code)
+	}
+	_, _, err := e.ids.Find(context.Background(), e.fake.Issuer(), "link-sub")
+	if !errors.Is(err, ErrIdentityNotLinked) {
+		t.Fatal("callback must not auto-link")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.test/oauth/link", strings.NewReader("next=/settings"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(sessCookie)
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("link status = %d, want 303", rec.Code)
+	}
+	accountID, userID, err := e.ids.Find(context.Background(), e.fake.Issuer(), "link-sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accountID != "acct_1" || userID != "user_1" {
+		t.Fatalf("linked %s/%s", accountID, userID)
+	}
+}
+
+func TestOAuthLinkRequiresRecentAuth(t *testing.T) {
+	e := newOAuthEnv(t)
+	_, token := issueSession(t, e.a, e.store, "acct_1", "user_1")
+	e.clock.Advance(11 * time.Minute)
+	req := httptest.NewRequest(http.MethodPost, "https://example.test/oauth/link", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if rec.Header().Get("Location") != "/reauth" {
+		t.Fatalf("Location = %q, want /reauth", rec.Header().Get("Location"))
+	}
+	_, _, err := e.ids.Find(context.Background(), e.fake.Issuer(), "link-sub")
+	if !errors.Is(err, ErrIdentityNotLinked) {
+		t.Fatal("stale session must not link")
+	}
+}
+
+func TestOAuthInvitationReuseFails(t *testing.T) {
+	e := newOAuthEnv(t)
+	invToken := e.inv.Issue("acct_9", "user_9", time.Hour, "")
+
+	run := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://example.test/oauth/google/start?invitation="+url.QueryEscape(invToken), nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		startRec := httptest.NewRecorder()
+		e.mux.ServeHTTP(startRec, req)
+		tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+		code, state := e.captureCode(startRec.Header().Get("Location"))
+		return e.callback("google", code, state, "", tx)
+	}
+
+	e.fake.setSubject("invited-sub")
+	first := run()
+	if first.Code != http.StatusSeeOther || first.Header().Get("Location") != "/" {
+		t.Fatalf("first invitation callback = %d %q", first.Code, first.Header().Get("Location"))
+	}
+	accountID, userID, err := e.ids.Find(context.Background(), e.fake.Issuer(), "invited-sub")
+	if err != nil || accountID != "acct_9" || userID != "user_9" {
+		t.Fatalf("Find after invite = %s/%s err=%v", accountID, userID, err)
+	}
+
+	e.fake.setSubject("invited-sub-reuse")
+	second := run()
+	assertOAuthFailure(t, e, second)
+	_, _, err = e.ids.Find(context.Background(), e.fake.Issuer(), "invited-sub-reuse")
+	if !errors.Is(err, ErrIdentityNotLinked) {
+		t.Fatal("reused invitation must not link a second identity")
 	}
 }
 

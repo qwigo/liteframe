@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"sync"
+	"time"
 )
 
 // ErrIdentityNotLinked is returned by IdentityLookup.Find when no account
@@ -88,4 +90,67 @@ func (m *MemoryIdentity) Link(ctx context.Context, accountID, userID, iss, sub s
 	}
 	m.records[key] = identityRecord{AccountID: accountID, UserID: userID}
 	return nil
+}
+
+type memoryInvitation struct {
+	AccountID string
+	UserID    string
+	ExpiresAt time.Time
+	Used      bool
+	FlowID    string
+}
+
+// MemoryInvitationStore is an in-memory InvitationStore for tests.
+// Tokens are single-use and may be bound to a browser flow ID.
+type MemoryInvitationStore struct {
+	mu    sync.Mutex
+	clock Clock
+	items map[string]memoryInvitation
+}
+
+// NewMemoryInvitationStore returns an empty store. A nil clock uses RealClock.
+func NewMemoryInvitationStore(clock Clock) *MemoryInvitationStore {
+	if clock == nil {
+		clock = RealClock{}
+	}
+	return &MemoryInvitationStore{clock: clock, items: make(map[string]memoryInvitation)}
+}
+
+// Issue stores a new invitation for accountID/userID. If flowID is non-empty,
+// Consume must present that same browser flow ID.
+func (s *MemoryInvitationStore) Issue(accountID, userID string, ttl time.Duration, flowID string) string {
+	token := rand.Text()
+	now := s.clock.Now()
+	if ttl <= 0 {
+		ttl = OAuthFlowTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items[token] = memoryInvitation{
+		AccountID: accountID,
+		UserID:    userID,
+		ExpiresAt: now.Add(ttl),
+		FlowID:    flowID,
+	}
+	return token
+}
+
+// Consume redeems token once. A used, expired, unknown, or mismatched
+// browser flow ID returns ErrInvitationInvalid.
+func (s *MemoryInvitationStore) Consume(ctx context.Context, token, browserFlowID string) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inv, ok := s.items[token]
+	if !ok || inv.Used || (!inv.ExpiresAt.IsZero() && !s.clock.Now().Before(inv.ExpiresAt)) {
+		return "", "", ErrInvitationInvalid
+	}
+	if inv.FlowID != "" && inv.FlowID != browserFlowID {
+		return "", "", ErrInvitationInvalid
+	}
+	inv.Used = true
+	s.items[token] = inv
+	return inv.AccountID, inv.UserID, nil
 }
