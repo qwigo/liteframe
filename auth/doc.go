@@ -32,7 +32,8 @@
 // is a documented gap).
 //
 // Remaining attacker capabilities: malware on the user's device can act
-// through the browser while signed in. Without device binding (not yet
-// enabled), a stolen cookie works until rotation detects reuse, it times
-// out, or it is revoked. This package does not claim to be secure.
+// through the browser while signed in. Malware present at sign-in may
+// defeat device binding. Browsers without DBSC keep rotation, timeout,
+// and revoke only: a stolen cookie works until rotation, timeout, or
+// revoke. This package does not claim to be secure.
 package auth
