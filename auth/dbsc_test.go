@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -247,6 +248,109 @@ func TestSessionTokenRejectedAsBound(t *testing.T) {
 	}
 }
 
+func TestDBSCRegisterOnce(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+
+	rec := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("Cache-Control") != cacheNoStore {
+		t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("register response has Access-Control-Allow-Origin")
+	}
+	var body dbscSessionInstructions
+	if err := json.NewDecoder(rec.Result().Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.SessionIdentifier == "" || body.SessionIdentifier == plain {
+		t.Fatalf("session_identifier = %q, want a distinct non-empty value", body.SessionIdentifier)
+	}
+	if body.RefreshURL != DBSCRefreshPath {
+		t.Fatalf("refresh_url = %q, want %s", body.RefreshURL, DBSCRefreshPath)
+	}
+	if body.Scope.IncludeSite {
+		t.Fatal("include_site = true, want false")
+	}
+	if !hasExcludePath(body.Scope.ScopeSpecification, "/static") {
+		t.Fatalf("scope_specification = %+v, want exclude /static", body.Scope.ScopeSpecification)
+	}
+	if len(body.Credentials) != 1 || body.Credentials[0].Type != "cookie" || body.Credentials[0].Name != BoundCookieName {
+		t.Fatalf("credentials = %+v", body.Credentials)
+	}
+	attrs := body.Credentials[0].Attributes
+	for _, want := range []string{"Path=/", "Secure", "HttpOnly", "SameSite=Strict"} {
+		if !strings.Contains(attrs, want) {
+			t.Fatalf("credentials attributes %q missing %s", attrs, want)
+		}
+	}
+	bound := cookieNamed(t, rec, BoundCookieName)
+	if _, err := a.Tokens.Validate(bound.Value, TokenTypeSessionBound); err != nil {
+		t.Fatalf("bound cookie: %v", err)
+	}
+	got, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Device.PublicKey) == 0 || got.Device.Identifier != body.SessionIdentifier {
+		t.Fatalf("stored device = %+v", got.Device)
+	}
+}
+
+func TestDBSCRegisterSecondKeyUnauthorized(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	rec := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first status = %d", rec.Code)
+	}
+	first, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := mustP256(t)
+	ch2, err := store.AddChallenge(context.Background(), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = doDBSCRegister(t, a, token, signDBSCProof(t, other, ch2, true, jwt.SigningMethodES256, dbscProofTyp))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("second status = %d, want 401", rec.Code)
+	}
+	second, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(second.Device.PublicKey) != string(first.Device.PublicKey) {
+		t.Fatal("stored public key changed on second register")
+	}
+	if second.Device.Identifier != first.Device.Identifier {
+		t.Fatal("session_identifier changed on second register")
+	}
+}
+
+func TestDBSCRegisterWrongProofUnauthorized(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, _ := boundSession(t, a, store)
+	rec := doDBSCRegister(t, a, token, signDBSCProof(t, priv, "not-the-challenge", true, jwt.SigningMethodES256, dbscProofTyp))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("error response has Access-Control-Allow-Origin")
+	}
+}
+
 func TestRegisterProofVerifies(t *testing.T) {
 	priv := mustP256(t)
 	proof := signDBSCProof(t, priv, "challenge-1", true, jwt.SigningMethodES256, "dbsc+jwt")
@@ -362,6 +466,46 @@ func FuzzProof(f *testing.F) {
 			t.Fatal("refresh err must return nil key and empty jti")
 		}
 	})
+}
+
+func boundSession(t *testing.T, a *Authenticator, store *MemoryStore) (plain, token string, priv *ecdsa.PrivateKey, challenge string) {
+	t.Helper()
+	plain, token = issueSession(t, a, store, "acct_1", "user_1")
+	priv = mustP256(t)
+	var err error
+	challenge, err = store.AddChallenge(context.Background(), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plain, token, priv, challenge
+}
+
+func doDBSCRegister(t *testing.T, a *Authenticator, sessionToken, proof string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "https://example.test"+DBSCRegisterPath, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sessionToken})
+	req.Header.Set(headerSecureSessionResponse, `"`+proof+`"`)
+	rec := httptest.NewRecorder()
+	a.DBSCRegisterHandler().ServeHTTP(rec, req)
+	return rec
+}
+
+func hasExcludePath(rules []dbscScopeRule, path string) bool {
+	for _, r := range rules {
+		if r.Type == "exclude" && r.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotRotation(rec *Session) RotationState {
+	return rec.Rotation
+}
+
+func rotationChanged(a, b RotationState) bool {
+	return a.CurrentID != b.CurrentID || a.PendingID != b.PendingID || a.PreviousID != b.PreviousID ||
+		!a.CurrentAt.Equal(b.CurrentAt) || !a.PreviousUntil.Equal(b.PreviousUntil)
 }
 
 func mustP256(t testing.TB) *ecdsa.PrivateKey {

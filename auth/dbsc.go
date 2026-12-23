@@ -18,7 +18,14 @@
 // forbids using it for access control, and we ignore it for access.
 package auth
 
-import "strconv"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+)
 
 const (
 	// DBSCRegisterPath is the registration endpoint offered at login.
@@ -31,8 +38,182 @@ const (
 	headerSecureSessionChallenge    = "Secure-Session-Challenge"
 	headerSecSecureSessionID        = "Sec-Secure-Session-Id"
 	headerSecureSessionSkipped      = "Secure-Session-Skipped"
+
+	boundCookieAttributes = "Path=/; Secure; HttpOnly; SameSite=Strict"
 )
 
 func formatRegistrationHeader(challenge string) string {
 	return `(ES256);path="` + DBSCRegisterPath + `";challenge=` + strconv.Quote(challenge)
+}
+
+func formatChallengeHeader(challenge, identifier string) string {
+	return strconv.Quote(challenge) + `;id=` + strconv.Quote(identifier)
+}
+
+type dbscSessionInstructions struct {
+	SessionIdentifier string           `json:"session_identifier"`
+	RefreshURL        string           `json:"refresh_url"`
+	Scope             dbscScope        `json:"scope"`
+	Credentials       []dbscCredential `json:"credentials"`
+}
+
+type dbscScope struct {
+	IncludeSite        bool            `json:"include_site"`
+	ScopeSpecification []dbscScopeRule `json:"scope_specification"`
+}
+
+type dbscScopeRule struct {
+	Type string `json:"type"`
+	Path string `json:"path"`
+}
+
+type dbscCredential struct {
+	Type       string `json:"type"`
+	Name       string `json:"name"`
+	Attributes string `json:"attributes"`
+}
+
+func dbscRegistrationBody(identifier string) dbscSessionInstructions {
+	return dbscSessionInstructions{
+		SessionIdentifier: identifier,
+		RefreshURL:        DBSCRefreshPath,
+		Scope: dbscScope{
+			IncludeSite: false,
+			ScopeSpecification: []dbscScopeRule{
+				{Type: "exclude", Path: "/static"},
+			},
+		},
+		Credentials: []dbscCredential{
+			{
+				Type:       "cookie",
+				Name:       BoundCookieName,
+				Attributes: boundCookieAttributes,
+			},
+		},
+	}
+}
+
+// DBSCRegisterHandler returns a POST-only handler for Secure-Session-Registration.
+// It binds a device public key to the current session once. Rotation IDs are
+// accepted without issuing a pending rid.
+func (a *Authenticator) DBSCRegisterHandler() http.Handler {
+	return http.HandlerFunc(a.serveDBSCRegister)
+}
+
+func (a *Authenticator) serveDBSCRegister(w http.ResponseWriter, r *http.Request) {
+	setDBSCHeaders(w)
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	claims, sess, err := a.authenticateDBSC(r)
+	if err != nil {
+		if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if len(sess.Device.PublicKey) > 0 {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	pub, jti, err := parseDBSCProof(r.Header.Get(headerSecureSessionResponse), dbscProofRegister, nil)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if err := a.Store.ConsumeChallenge(r.Context(), claims.SessionID, jti); err != nil {
+		if errors.Is(err, ErrNoSession) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, errChallengeInvalid) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	identifier, err := a.Store.BindDevice(r.Context(), claims.SessionID, pub)
+	if err != nil {
+		if errors.Is(err, errDeviceKeyPresent) || errors.Is(err, ErrNoSession) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err := a.writeBoundCookie(w, claims); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err := a.writeNewChallenge(r.Context(), w, claims.SessionID, identifier); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(dbscRegistrationBody(identifier))
+}
+
+func (a *Authenticator) authenticateDBSC(r *http.Request) (*Claims, *Session, error) {
+	claims, sess, _, err := a.lookupSession(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := a.Tokens.clock.Now()
+	if !rotationIDAccepted(sess, claims.RotationID, now) {
+		return nil, nil, ErrNoSession
+	}
+	return claims, sess, nil
+}
+
+func rotationIDAccepted(sess *Session, rid string, now time.Time) bool {
+	if sess == nil {
+		return false
+	}
+	if rid == sess.Rotation.CurrentID {
+		return true
+	}
+	if sess.Rotation.PendingID != "" && rid == sess.Rotation.PendingID {
+		return true
+	}
+	if sess.Rotation.PreviousID != "" && rid == sess.Rotation.PreviousID && !now.After(sess.Rotation.PreviousUntil) {
+		return true
+	}
+	return false
+}
+
+func (a *Authenticator) writeBoundCookie(w http.ResponseWriter, claims *Claims) error {
+	token, err := a.Tokens.Sign(TokenTypeSessionBound, Claims{
+		AccountID:  claims.AccountID,
+		UserID:     claims.UserID,
+		SessionID:  claims.SessionID,
+		RotationID: claims.RotationID,
+	})
+	if err != nil {
+		return err
+	}
+	SetBoundCookie(w, token)
+	return nil
+}
+
+func (a *Authenticator) writeNewChallenge(ctx context.Context, w http.ResponseWriter, sessionID, identifier string) error {
+	ch, err := a.Store.AddChallenge(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	w.Header().Set(headerSecureSessionChallenge, formatChallengeHeader(ch, identifier))
+	return nil
+}
+
+func setDBSCHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", cacheNoStore)
 }
