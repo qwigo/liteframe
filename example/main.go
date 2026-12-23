@@ -39,6 +39,9 @@
 //
 // This example does not ship a login HTML page or user table. Hosts render
 // /login and implement PasswordVerifier and IdentityLookup persistence.
+// GET/PUT/PATCH/DELETE /docs/{id} is a tiny in-memory tenant resource
+// keyed by (account from AccountScope, resource id). Other tenants
+// receive 404, never 403.
 package main
 
 import (
@@ -111,6 +114,9 @@ func main() {
 	if err := registerOAuth(mux, authn); err != nil {
 		log.Fatal(err)
 	}
+
+	docs := NewTenantStore()
+	mountDocs(mux, authn, docs)
 
 	handler, err := auth.Protect(auth.SecurityHeaders(mux), cfg.OriginConfig())
 	if err != nil {

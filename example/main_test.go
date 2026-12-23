@@ -76,6 +76,9 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"CallbackHandler",
 		"LinkHandler",
 		"NewMemoryIdentity",
+		"NewTenantStore",
+		"mountDocs",
+		"AccountScope",
 	} {
 		if !strings.Contains(src, name) {
 			t.Fatalf("example source missing %q", name)
