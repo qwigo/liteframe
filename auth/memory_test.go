@@ -28,6 +28,9 @@ func TestMemoryStoreCreateCheck(t *testing.T) {
 	if rec.AccountID != "acct_1" || rec.UserID != "user_1" {
 		t.Fatalf("record IDs = %s/%s, want acct_1/user_1", rec.AccountID, rec.UserID)
 	}
+	if rec.PublicID == "" || rec.PublicID == id1 {
+		t.Fatalf("PublicID = %q, want a non-empty value distinct from the session ID", rec.PublicID)
+	}
 	wantHash := sha256.Sum256([]byte(id1))
 	if rec.IDHash != wantHash {
 		t.Fatal("record IDHash is not SHA-256 of the plaintext session ID")

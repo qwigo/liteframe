@@ -2,10 +2,14 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"sync"
 	"time"
 )
+
+var _ Store = (*MemoryStore)(nil)
 
 // MemoryStore is an in-memory Store for tests and single-process development
 // only. Mutations are guarded by an in-process mutex; it cannot provide
@@ -23,6 +27,15 @@ type MemoryStore struct {
 // NewMemoryStore returns a MemoryStore. A nil clock uses RealClock. Zero idle
 // or absolute durations use the Config defaults (1h and 12h).
 func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalStatus) *MemoryStore {
+	if clock == nil {
+		clock = RealClock{}
+	}
+	if idle == 0 {
+		idle = defaultIdleTimeout
+	}
+	if absolute == 0 {
+		absolute = defaultAbsoluteLifetime
+	}
 	return &MemoryStore{
 		clock:    clock,
 		idle:     idle,
@@ -32,12 +45,48 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 	}
 }
 
+// Create stores a new session keyed by SHA-256 of a crypto/rand.Text ID.
 func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Session, error) {
-	return "", nil, errors.New("auth: not implemented")
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	now := s.clock.Now()
+	plain := rand.Text()
+	publicID := rand.Text()
+	for publicID == plain {
+		publicID = rand.Text()
+	}
+	rec := &Session{
+		IDHash:         hashSessionID(plain),
+		PublicID:       publicID,
+		AccountID:      in.AccountID,
+		UserID:         in.UserID,
+		CreatedAt:      now,
+		LastSeenAt:     now,
+		LastFullSignIn: now,
+		Rotation: RotationState{
+			CurrentID: rand.Text(),
+			CurrentAt: now,
+		},
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[rec.IDHash] = rec
+	return plain, cloneSession(rec), nil
 }
 
+// Check returns the session for plainSessionID. Missing records are ErrNoSession.
 func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error) {
-	return nil, errors.New("auth: not implemented")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return nil, ErrNoSession
+	}
+	return cloneSession(rec), nil
 }
 
 func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
@@ -53,5 +102,26 @@ func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string)
 }
 
 func (s *MemoryStore) debugHasPlain(id string) bool {
-	return false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.sessions[hashSessionID(id)]
+	return ok
+}
+
+func hashSessionID(plain string) [32]byte {
+	return sha256.Sum256([]byte(plain))
+}
+
+func cloneSession(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Device.PublicKey != nil {
+		cp.Device.PublicKey = append([]byte(nil), s.Device.PublicKey...)
+	}
+	if s.Device.Challenges != nil {
+		cp.Device.Challenges = append([]DeviceChallenge(nil), s.Device.Challenges...)
+	}
+	return &cp
 }
