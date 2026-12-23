@@ -41,6 +41,12 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 				ClientID:     fake.clientID,
 				ClientSecret: fakeClientSecret,
 			},
+			"microsoft": {
+				Issuer:       fake.Issuer(),
+				ClientID:     fake.clientID,
+				ClientSecret: fakeClientSecret,
+				TenantID:     "11111111-1111-1111-1111-111111111111",
+			},
 		},
 		Identity:   ids,
 		Flows:      flows,
@@ -240,6 +246,166 @@ func TestOAuthCallbackSignsInByIssSub(t *testing.T) {
 	if _, err := e.store.Check(context.Background(), claims.SessionID, "acct_1", "user_1"); err != nil {
 		t.Fatalf("Store.Check: %v", err)
 	}
+}
+
+func TestOAuthCallbackFailureTable(t *testing.T) {
+	type setupFn func(e *oauthEnv) *httptest.ResponseRecorder
+	cases := []struct {
+		name  string
+		setup setupFn
+	}{
+		{
+			name: "replayed callback",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				first := e.callback("google", code, state, "", tx)
+				if first.Code != http.StatusSeeOther || first.Header().Get("Location") != "/dash" {
+					e.t.Fatalf("first callback status=%d loc=%q", first.Code, first.Header().Get("Location"))
+				}
+				return e.callback("google", code, state, "", tx)
+			},
+		},
+		{
+			name: "different browser missing cookie",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				return e.callback("google", code, state, "")
+			},
+		},
+		{
+			name: "wrong state",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, _ := e.captureCode(startRec.Header().Get("Location"))
+				return e.callback("google", code, "attacker-state", "", tx)
+			},
+		},
+		{
+			name: "google flow to microsoft callback",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				return e.callback("microsoft", code, state, "", tx)
+			},
+		},
+		{
+			name: "wrong iss parameter",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				return e.callback("google", code, state, "iss="+url.QueryEscape("https://evil.example"), tx)
+			},
+		},
+		{
+			name: "wrong nonce",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				e.fake.setNonce("attacker-nonce")
+				return e.callback("google", code, state, "", tx)
+			},
+		},
+		{
+			name: "missing nonce",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				e.fake.omitNonceClaim()
+				return e.callback("google", code, state, "", tx)
+			},
+		},
+		{
+			name: "code for a different PKCE challenge",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startA := e.start("/dash")
+				codeA, _ := e.captureCode(startA.Header().Get("Location"))
+				startB := e.start("/dash")
+				txB := cookieNamed(e.t, startB, OAuthTxCookieName)
+				_, stateB := e.captureCode(startB.Header().Get("Location"))
+				return e.callback("google", codeA, stateB, "", txB)
+			},
+		},
+		{
+			name: "wrong audience",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				e.fake.setAudience("other-client-id")
+				return e.callback("google", code, state, "", tx)
+			},
+		},
+		{
+			name: "expired flow",
+			setup: func(e *oauthEnv) *httptest.ResponseRecorder {
+				e.linkFakeUser()
+				startRec := e.start("/dash")
+				tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+				code, state := e.captureCode(startRec.Header().Get("Location"))
+				e.clock.Advance(11 * time.Minute)
+				return e.callback("google", code, state, "", tx)
+			},
+		},
+	}
+
+	var messages []string
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newOAuthEnv(t)
+			rec := tc.setup(e)
+			msg := assertOAuthFailure(t, e, rec)
+			messages = append(messages, msg)
+		})
+	}
+	for i := 1; i < len(messages); i++ {
+		if messages[i] != messages[0] {
+			t.Fatalf("failure messages differ: %q vs %q", messages[0], messages[i])
+		}
+	}
+}
+
+func assertOAuthFailure(t *testing.T, e *oauthEnv, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 (headers=%v)", rec.Code, rec.Header())
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc.Path != "/login" {
+		t.Fatalf("Location path = %q, want /login", loc.Path)
+	}
+	msg := loc.Query().Get("error")
+	if msg != OAuthFailedMessage {
+		t.Fatalf("error = %q, want %q", msg, OAuthFailedMessage)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name != SessionCookieName || c.Value == "" || c.MaxAge < 0 {
+			continue
+		}
+		if _, err := e.a.Tokens.Validate(c.Value, TokenTypeSession); err == nil {
+			t.Fatal("failure created a session cookie")
+		}
+	}
+	return msg
 }
 
 func TestOAuthSessionHasNoProviderTokenFields(t *testing.T) {
