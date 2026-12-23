@@ -268,3 +268,58 @@ func TestValidateAcceptsIatFiveSecondsInFuture(t *testing.T) {
 	claims, err := svc.Validate(future, sessionTyp)
 	assertInvalidToken(t, claims, err)
 }
+
+func TestKeyRotationKeepsOldKeyUntilRemoved(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	k1 := highVarietyKey(t)
+	k2 := highVarietyKey(t)
+
+	svcA, err := NewTokenService(Config{
+		Issuer:    testIssuer,
+		Keys:      map[string]string{"k1": k1},
+		ActiveKID: "k1",
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := svcA.Sign(sessionTyp, testClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svcB, err := NewTokenService(Config{
+		Issuer:    testIssuer,
+		Keys:      map[string]string{"k1": k1, "k2": k2},
+		ActiveKID: "k2",
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svcB.Validate(token, sessionTyp)
+	if err != nil {
+		t.Fatalf("old token should validate while k1 remains: %v", err)
+	}
+	if got == nil || got.AccountID != "acct_1" {
+		t.Fatalf("claims = %+v", got)
+	}
+
+	svcC, err := NewTokenService(Config{
+		Issuer:    testIssuer,
+		Keys:      map[string]string{"k2": k2},
+		ActiveKID: "k2",
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := svcC.Validate(token, sessionTyp)
+	assertInvalidToken(t, claims, err)
+
+	unknown := signArbitrary(t, svcC.keys["k2"], standardHeader(sessionTyp, "k1"), standardClaims(t0.Unix(), nil))
+	claims, err = svcC.Validate(unknown, sessionTyp)
+	assertInvalidToken(t, claims, err)
+}
