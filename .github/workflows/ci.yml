@@ -25,6 +25,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Build example
+        run: go build -o "${RUNNER_TEMP:-/tmp}/liteframe-example" ./example
+
       - name: Test
         run: go test -race ./...
 

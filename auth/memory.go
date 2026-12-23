@@ -1,0 +1,268 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"sync"
+	"time"
+)
+
+var _ Store = (*MemoryStore)(nil)
+
+// MemoryStore is an in-memory Store for tests and single-process development
+// only. Mutations are guarded by an in-process mutex; it cannot provide
+// atomicity across processes. Production hosts should use a Postgres or Redis
+// Store.
+type MemoryStore struct {
+	mu       sync.Mutex
+	clock    Clock
+	idle     time.Duration
+	absolute time.Duration
+	status   PrincipalStatus
+	failNext error
+	sessions map[[32]byte]*Session
+}
+
+// NewMemoryStore returns a MemoryStore. A nil clock uses RealClock.
+// Non-positive idle or absolute durations use the Config defaults (1h and 12h).
+func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalStatus) *MemoryStore {
+	if clock == nil {
+		clock = RealClock{}
+	}
+	if idle <= 0 {
+		idle = defaultIdleTimeout
+	}
+	if absolute <= 0 {
+		absolute = defaultAbsoluteLifetime
+	}
+	return &MemoryStore{
+		clock:    clock,
+		idle:     idle,
+		absolute: absolute,
+		status:   status,
+		sessions: make(map[[32]byte]*Session),
+	}
+}
+
+// FailNext makes the next Create, Check, Revoke, RevokeAllForUser, or
+// ListForUser call return err. Used by middleware tests to prove fail-closed
+// 503 handling. A nil err clears a pending failure.
+func (s *MemoryStore) FailNext(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failNext = err
+}
+
+func (s *MemoryStore) consumeFailLocked() error {
+	err := s.failNext
+	s.failNext = nil
+	return err
+}
+
+// Create stores a new session keyed by SHA-256 of a crypto/rand.Text ID.
+func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Session, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if in.AccountID == "" || in.UserID == "" {
+		return "", nil, errAccountUserRequired
+	}
+	now := s.clock.Now()
+	plain := rand.Text()
+	publicID := rand.Text()
+	rec := &Session{
+		IDHash:         hashSessionID(plain),
+		PublicID:       publicID,
+		AccountID:      in.AccountID,
+		UserID:         in.UserID,
+		CreatedAt:      now,
+		LastSeenAt:     now,
+		LastFullSignIn: now,
+		Rotation: RotationState{
+			CurrentID: rand.Text(),
+			CurrentAt: now,
+		},
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return "", nil, err
+	}
+	for rec.PublicID == plain || s.publicIDLocked(rec.PublicID) {
+		rec.PublicID = rand.Text()
+	}
+	s.sessions[rec.IDHash] = rec
+	return plain, cloneSession(rec), nil
+}
+
+// Check returns the session for plainSessionID. Missing records, account or
+// user mismatch, idle or absolute timeout, and a disabled principal are
+// ErrNoSession. A PrincipalStatus error is returned as-is so callers can fail
+// closed.
+func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if err := s.consumeFailLocked(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	rec, err := s.lookupLiveLocked(plainSessionID, accountID, userID)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	status := s.status
+	hash := rec.IDHash
+	s.mu.Unlock()
+
+	if status != nil {
+		disabled, err := status.Disabled(ctx, accountID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if disabled {
+			return nil, ErrNoSession
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, err = s.lookupLiveLocked(plainSessionID, accountID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if rec.IDHash != hash {
+		return nil, ErrNoSession
+	}
+	now := s.clock.Now()
+	if now.Sub(rec.LastSeenAt) >= time.Minute {
+		rec.LastSeenAt = now
+	}
+	return cloneSession(rec), nil
+}
+
+// Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
+// can still clear cookies.
+func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
+	delete(s.sessions, hashSessionID(plainSessionID))
+	return nil
+}
+
+// RevokeAllForUser deletes every session for the account/user pair (sign-out
+// everywhere, password/email change, disablement). It does not create a
+// replacement session; the caller must Create if the current device should
+// stay signed in.
+func (s *MemoryStore) RevokeAllForUser(ctx context.Context, accountID, userID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
+	for h, rec := range s.sessions {
+		if rec.AccountID == accountID && rec.UserID == userID {
+			delete(s.sessions, h)
+		}
+	}
+	return nil
+}
+
+// ListForUser returns listing DTOs for the user's sessions. It never includes
+// session IDs or ID hashes. Current is left false; the caller marks the
+// request's own session using PublicID.
+func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return nil, err
+	}
+	now := s.clock.Now()
+	var out []SessionInfo
+	for _, rec := range s.sessions {
+		if rec.AccountID != accountID || rec.UserID != userID {
+			continue
+		}
+		if sessionTimedOut(rec, now, s.idle, s.absolute) {
+			delete(s.sessions, rec.IDHash)
+			continue
+		}
+		out = append(out, SessionInfo{
+			PublicID:    rec.PublicID,
+			CreatedAt:   rec.CreatedAt,
+			LastSeenAt:  rec.LastSeenAt,
+			UserAgent:   rec.UserAgent,
+			DeviceBound: len(rec.Device.PublicKey) > 0,
+		})
+	}
+	return out, nil
+}
+
+func (s *MemoryStore) lookupLiveLocked(plainSessionID, accountID, userID string) (*Session, error) {
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return nil, ErrNoSession
+	}
+	if rec.AccountID != accountID || rec.UserID != userID {
+		return nil, ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return nil, ErrNoSession
+	}
+	return rec, nil
+}
+
+func (s *MemoryStore) publicIDLocked(publicID string) bool {
+	for _, rec := range s.sessions {
+		if rec.PublicID == publicID {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionTimedOut(rec *Session, now time.Time, idle, absolute time.Duration) bool {
+	return now.Sub(rec.LastSeenAt) > idle || now.Sub(rec.CreatedAt) > absolute
+}
+
+func (s *MemoryStore) debugHasPlain(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.sessions[hashSessionID(id)]
+	return ok
+}
+
+func hashSessionID(plain string) [32]byte {
+	return sha256.Sum256([]byte(plain))
+}
+
+func cloneSession(s *Session) *Session {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Device.PublicKey != nil {
+		cp.Device.PublicKey = append([]byte(nil), s.Device.PublicKey...)
+	}
+	if s.Device.Challenges != nil {
+		cp.Device.Challenges = append([]DeviceChallenge(nil), s.Device.Challenges...)
+	}
+	return &cp
+}

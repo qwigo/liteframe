@@ -1,0 +1,54 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func TestExampleSourceHasNoSecrets(t *testing.T) {
+	data, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	if strings.Contains(src, "-----BEGIN") {
+		t.Fatal("example source contains PEM material")
+	}
+	// Standard base64 of 32 bytes is 44 characters, typically with padding.
+	keyLit := regexp.MustCompile(`["'][A-Za-z0-9+/]{43,}={0,2}["']`)
+	if keyLit.MatchString(src) {
+		t.Fatal("example source contains a 32-byte base64 literal")
+	}
+}
+
+func TestExampleDocumentsEnvVars(t *testing.T) {
+	data, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, name := range []string{
+		"LITEFRAME_ISSUER",
+		"LITEFRAME_ACTIVE_KID",
+		"LITEFRAME_SESSION_KEYS",
+		"MemoryStore",
+		"single-process",
+	} {
+		if !strings.Contains(src, name) {
+			t.Fatalf("example source missing %q", name)
+		}
+	}
+}
+
+func TestExampleBuild(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "liteframe-example")
+	cmd := exec.Command("go", "build", "-o", out, ".")
+	cmd.Dir = "."
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, b)
+	}
+}

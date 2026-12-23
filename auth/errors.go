@@ -6,6 +6,14 @@ import "errors"
 // failure. The cause is wrapped for logs; callers should use errors.Is.
 var ErrInvalidToken = errors.New("auth: invalid token")
 
+// ErrNoSession is returned by Store.Check when the session is missing, the
+// account or user does not match, a timeout has passed, or the principal is
+// disabled. Other store failures must not be converted to ErrNoSession
+// (middleware maps those to HTTP 503).
+var ErrNoSession = errors.New("auth: no session")
+
+var errAccountUserRequired = errors.New("auth: account id and user id are required")
+
 type invalidTokenError struct {
 	cause error
 }
