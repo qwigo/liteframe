@@ -493,3 +493,51 @@ func TestRotationHoursOfNormalUseNoReuse(t *testing.T) {
 		t.Fatalf("LastFullSignIn = %v, want unchanged %v", got.LastFullSignIn, fullSignIn)
 	}
 }
+
+func TestCompareRotationParallelPromoteSingleWinner(t *testing.T) {
+	clock, store, plain, rec, _ := rotationFixture(t)
+	clock.Advance(RotationInterval)
+	out, err := store.CompareRotation(context.Background(), plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := out.PendingRID
+	oldCurrent := rec.Rotation.CurrentID
+
+	const n = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, n)
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			got, err := store.CompareRotation(context.Background(), plain, pending)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if got.Status != RotationAccepted {
+				errCh <- errors.New("not accepted")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	got, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending {
+		t.Fatalf("CurrentID = %q, want the pending rid %q (single winner)", got.Rotation.CurrentID, pending)
+	}
+	if got.Rotation.PendingID != "" {
+		t.Fatalf("PendingID = %q, want empty", got.Rotation.PendingID)
+	}
+	if got.Rotation.PreviousID != oldCurrent {
+		t.Fatalf("PreviousID = %q, want old current %q", got.Rotation.PreviousID, oldCurrent)
+	}
+}
