@@ -77,10 +77,12 @@ func (a *Authenticator) serveLogin(w http.ResponseWriter, r *http.Request) {
 	ipk := "ip:" + ipKey(ip)
 
 	if retry, ok := a.allowKey(acctKey, AccountFailureLimit); !ok {
+		a.logSecurity(r, EventRateLimited, "", "")
 		writeRateLimited(w, retry)
 		return
 	}
 	if retry, ok := a.allowKey(ipk, IPFailureLimit); !ok {
+		a.logSecurity(r, EventRateLimited, "", "")
 		writeRateLimited(w, retry)
 		return
 	}
@@ -90,6 +92,7 @@ func (a *Authenticator) serveLogin(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrInvalidCredentials) {
 			a.recordKey(acctKey, AccountFailureLimit)
 			a.recordKey(ipk, IPFailureLimit)
+			a.logSecurity(r, EventSignInFailure, "", "")
 			writeInvalidCredentials(w)
 			return
 		}
@@ -99,7 +102,10 @@ func (a *Authenticator) serveLogin(w http.ResponseWriter, r *http.Request) {
 
 	if err := a.CompleteLogin(w, r, accountID, userID, next, http.SameSiteStrictMode); err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
+	a.logSecurity(r, EventSignInSuccess, accountID, userID)
+	a.notify(r, NotifyNewSignIn, accountID, userID)
 }
 
 func (a *Authenticator) allowKey(key string, limit int) (time.Duration, bool) {
@@ -141,14 +147,16 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 		return errors.New("auth: authenticator is not configured")
 	}
 	setAuthCacheHeaders(w)
-	if old := a.validSessionID(r); old != "" {
-		if err := a.Store.Revoke(r.Context(), old); err != nil {
+	if prev, _, _, err := a.lookupSession(r); err == nil && prev != nil {
+		if err := a.Store.Revoke(r.Context(), prev.SessionID); err != nil {
 			return err
 		}
+		a.logSecurity(r, EventRevocation, prev.AccountID, prev.UserID)
 	}
 	plain, rec, err := a.Store.Create(r.Context(), CreateSession{
 		AccountID: accountID,
 		UserID:    userID,
+		UserAgent: CoarseUserAgent(r.UserAgent()),
 	})
 	if err != nil {
 		return err
@@ -166,14 +174,6 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 	SetSessionCookie(w, token, sameSite)
 	http.Redirect(w, r, SafeNext(next), http.StatusSeeOther)
 	return nil
-}
-
-func (a *Authenticator) validSessionID(r *http.Request) string {
-	claims, _, err := a.authenticate(r)
-	if err != nil || claims == nil {
-		return ""
-	}
-	return claims.SessionID
 }
 
 // LogoutHandler returns a POST-only logout handler. GET does not revoke
@@ -205,6 +205,8 @@ func (a *Authenticator) serveLogout(w http.ResponseWriter, r *http.Request) {
 			if err := a.Store.Revoke(r.Context(), claims.SessionID); err != nil {
 				incomplete = true
 				a.logf("auth: session revoke failed during logout; sign-out may be incomplete")
+			} else {
+				a.logSecurity(r, EventLogout, claims.AccountID, claims.UserID)
 			}
 		}
 	}

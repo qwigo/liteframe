@@ -11,13 +11,18 @@ import (
 // has passed, or the principal is disabled. Any other error is an internal
 // failure (fail closed).
 //
-// Rotation compare and DBSC methods are added in later issues; backends
-// persist Rotation and Device fields now.
+// Device-binding methods are added in a later issue; backends persist
+// Rotation and Device fields now.
 type Store interface {
 	Create(ctx context.Context, in CreateSession) (plainSessionID string, rec *Session, err error)
 	Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error)
+	// CompareRotation is one atomic step: accept current/pending/previous,
+	// issue a pending rid when the current rid is at least RotationInterval
+	// old, or revoke the session on reuse of any other rid.
+	CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error)
 	Revoke(ctx context.Context, plainSessionID string) error
 	RevokeAllForUser(ctx context.Context, accountID, userID string) error
+	RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error
 	ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error)
 }
 
@@ -26,6 +31,9 @@ type Store interface {
 type CreateSession struct {
 	AccountID string
 	UserID    string
+	// UserAgent is a coarse browser/OS label (see CoarseUserAgent), not
+	// the raw header.
+	UserAgent string
 }
 
 // SessionInfo is a listing DTO for the active-sessions page. It never includes
@@ -71,7 +79,7 @@ type Session struct {
 }
 
 // RotationState is the theft-detection rotation IDs from spec §10.
-// CompareRotation is added in a later issue; backends persist these fields now.
+// CompareRotation updates these fields in one atomic step.
 type RotationState struct {
 	CurrentID     string
 	CurrentAt     time.Time

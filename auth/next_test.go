@@ -37,6 +37,7 @@ func TestSafeNextRejected(t *testing.T) {
 		"evil.com",
 		"/login",
 		"/logout",
+		"/reauth",
 		"/" + strings.Repeat("a", 2999),
 		"",
 		"/foo\\bar",

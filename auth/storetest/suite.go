@@ -29,14 +29,17 @@ func (s stubStatus) Disabled(ctx context.Context, accountID, userID string) (boo
 	return s.disabled, s.err
 }
 
-// Run exercises spec §4: Create, Check, timeouts, last-seen throttle, Revoke,
-// RevokeAllForUser, and ListForUser. It does not cover MemoryStore.FailNext.
+// Run exercises spec §4 and §10 store methods: Create, Check, timeouts,
+// last-seen throttle, Revoke, RevokeAllForUser, RevokeByPublicID,
+// CompareRotation, and ListForUser. It does not cover MemoryStore.FailNext.
 func Run(t *testing.T, newStore Factory) {
 	t.Helper()
 	t.Run("create_check", func(t *testing.T) { testCreateCheck(t, newStore) })
 	t.Run("mismatch_timeouts_disabled", func(t *testing.T) { testCheckRejects(t, newStore) })
 	t.Run("last_seen", func(t *testing.T) { testLastSeen(t, newStore) })
 	t.Run("revoke", func(t *testing.T) { testRevoke(t, newStore) })
+	t.Run("revoke_by_public_id", func(t *testing.T) { testRevokeByPublicID(t, newStore) })
+	t.Run("compare_rotation", func(t *testing.T) { testCompareRotation(t, newStore) })
 	t.Run("list", func(t *testing.T) { testList(t, newStore) })
 	t.Run("list_omits_expired", func(t *testing.T) { testListOmitsExpired(t, newStore) })
 	t.Run("create_rejects_empty_ids", func(t *testing.T) { testCreateRejectsEmptyIDs(t, newStore) })
@@ -267,6 +270,115 @@ func testRevoke(t *testing.T, newStore Factory) {
 	}
 	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
 		t.Fatalf("Check(B1 after A's sign-out-everywhere) error = %v, want nil", err)
+	}
+}
+
+func testRevokeByPublicID(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := newStore(t, clock, 0, 0, nil)
+
+	a1, recA1, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, recA2, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_a", recA1.PublicID); err != nil {
+		t.Fatalf("RevokeByPublicID(A1) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a1, "acct_1", "user_a"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check(revoked A1 by public ID) error = %v, want ErrNoSession", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("Check(A2) error = %v, want nil", err)
+	}
+	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
+		t.Fatalf("Check(B1) error = %v, want nil", err)
+	}
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_b", recA2.PublicID); err != nil {
+		t.Fatalf("cross-user RevokeByPublicID error = %v", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("A2 revoked by user_b public ID: %v", err)
+	}
+}
+
+func testCompareRotation(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	store := newStore(t, clock, 0, 0, nil)
+	plain, rec, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := rec.LastFullSignIn
+
+	clock.Advance(time.Minute)
+	out, err := store.CompareRotation(ctx, plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != auth.RotationAccepted || out.IssuePendingToken {
+		t.Fatalf("young current outcome = %+v, want accepted without pending", out)
+	}
+
+	clock.Advance(9 * time.Minute)
+	out, err = store.CompareRotation(ctx, plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Status != auth.RotationAccepted || !out.IssuePendingToken || out.PendingRID == "" {
+		t.Fatalf("10-minute current outcome = %+v, want pending issued", out)
+	}
+	pending := out.PendingRID
+	out2, err := store.CompareRotation(ctx, plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2.PendingRID != pending {
+		t.Fatalf("pending replaced: %q vs %q", out2.PendingRID, pending)
+	}
+
+	promoted, err := store.CompareRotation(ctx, plain, pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted.Status != auth.RotationAccepted {
+		t.Fatalf("promote status = %v", promoted.Status)
+	}
+	got, err := store.Check(ctx, plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending || got.Rotation.PendingID != "" {
+		t.Fatalf("after promote rotation = %+v", got.Rotation)
+	}
+	if !got.LastFullSignIn.Equal(full) {
+		t.Fatalf("LastFullSignIn changed: %v vs %v", got.LastFullSignIn, full)
+	}
+
+	reuse, err := store.CompareRotation(ctx, plain, "stolen-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reuse.Status != auth.RotationReuse {
+		t.Fatalf("stolen rid status = %v, want RotationReuse", reuse.Status)
+	}
+	if _, err := store.Check(ctx, plain, "acct_1", "user_1"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check after reuse = %v, want ErrNoSession", err)
 	}
 }
 

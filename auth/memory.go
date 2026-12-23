@@ -45,9 +45,10 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 	}
 }
 
-// FailNext makes the next Create, Check, Revoke, RevokeAllForUser, or
-// ListForUser call return err. Used by middleware tests to prove fail-closed
-// 503 handling. A nil err clears a pending failure.
+// FailNext makes the next Create, Check, CompareRotation, Revoke,
+// RevokeAllForUser, RevokeByPublicID, or ListForUser call return err.
+// Used by middleware tests to prove fail-closed 503 handling. A nil err
+// clears a pending failure.
 func (s *MemoryStore) FailNext(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,6 +80,7 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 		CreatedAt:      now,
 		LastSeenAt:     now,
 		LastFullSignIn: now,
+		UserAgent:      CoarseUserAgent(in.UserAgent),
 		Rotation: RotationState{
 			CurrentID: rand.Text(),
 			CurrentAt: now,
@@ -144,6 +146,61 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 	return cloneSession(rec), nil
 }
 
+// CompareRotation is one atomic step under the in-process mutex. It cannot
+// provide atomicity across processes; Postgres (#12) and Redis (#13) must
+// use SQL/Lua so two app processes cannot both promote the same pending rid.
+func (s *MemoryStore) CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return RotationOutcome{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return RotationOutcome{}, err
+	}
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return RotationOutcome{}, ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return RotationOutcome{}, ErrNoSession
+	}
+	return s.compareRotationLocked(rec, rid, now)
+}
+
+func (s *MemoryStore) compareRotationLocked(rec *Session, rid string, now time.Time) (RotationOutcome, error) {
+	switch {
+	case rid == rec.Rotation.CurrentID:
+		out := RotationOutcome{Status: RotationAccepted}
+		if rec.Rotation.PendingID != "" {
+			out.IssuePendingToken = true
+			out.PendingRID = rec.Rotation.PendingID
+			return out, nil
+		}
+		if now.Sub(rec.Rotation.CurrentAt) >= RotationInterval {
+			pending := rand.Text()
+			rec.Rotation.PendingID = pending
+			out.IssuePendingToken = true
+			out.PendingRID = pending
+		}
+		return out, nil
+	case rec.Rotation.PendingID != "" && rid == rec.Rotation.PendingID:
+		rec.Rotation.PreviousID = rec.Rotation.CurrentID
+		rec.Rotation.PreviousUntil = now.Add(PreviousRIDWindow)
+		rec.Rotation.CurrentID = rec.Rotation.PendingID
+		rec.Rotation.CurrentAt = now
+		rec.Rotation.PendingID = ""
+		return RotationOutcome{Status: RotationAccepted}, nil
+	case rec.Rotation.PreviousID != "" && rid == rec.Rotation.PreviousID && !now.After(rec.Rotation.PreviousUntil):
+		return RotationOutcome{Status: RotationAccepted}, nil
+	default:
+		delete(s.sessions, rec.IDHash)
+		return RotationOutcome{Status: RotationReuse}, nil
+	}
+}
+
 // Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
 // can still clear cookies.
 func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
@@ -156,6 +213,30 @@ func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
 		return err
 	}
 	delete(s.sessions, hashSessionID(plainSessionID))
+	return nil
+}
+
+// RevokeByPublicID deletes the session with publicID for this account/user.
+// Unknown IDs and IDs that belong to another user succeed without error so
+// listing UIs can retry. It never looks up a session by its secret ID.
+func (s *MemoryStore) RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
+	if publicID == "" {
+		return nil
+	}
+	for h, rec := range s.sessions {
+		if rec.PublicID == publicID && rec.AccountID == accountID && rec.UserID == userID {
+			delete(s.sessions, h)
+			return nil
+		}
+	}
 	return nil
 }
 

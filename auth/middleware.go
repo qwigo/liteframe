@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,13 +41,18 @@ type Authenticator struct {
 	// Logf logs operational messages without session IDs or tokens.
 	// Nil uses the standard log package.
 	Logf func(format string, args ...any)
+	// Notifier is the host email (or other) notifier. Nil is a no-op.
+	// Errors from Notifier do not change HTTP status.
+	Notifier Notifier
+	// Logger is used for structured security events. Nil uses slog.Default.
+	Logger *slog.Logger
 
 	hashCh chan struct{} // lazy semaphore; see hashSlots
 }
 
 // RequireLogin wraps next so that only requests with a valid session JWT
-// and a live store record proceed. Check order: token, session, (device
-// later), (rotation later).
+// and a live store record proceed. Check order: token, session, rotation,
+// (device later).
 func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setAuthCacheHeaders(w)
@@ -54,7 +60,7 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		claims, carried, err := a.authenticate(r)
+		claims, sess, rot, carried, err := a.authenticate(r)
 		if err != nil {
 			if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
 				writeUnauthenticated(w, r, carried)
@@ -63,37 +69,89 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		if rot.IssuePendingToken {
+			if err := a.writePendingCookie(w, claims, rot.PendingRID); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		r = r.WithContext(withClaims(r.Context(), claims))
+		r = r.WithContext(withSession(r.Context(), sess))
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, carried bool, err error) {
+func (a *Authenticator) writePendingCookie(w http.ResponseWriter, claims *Claims, pendingRID string) error {
+	next := Claims{
+		AccountID:  claims.AccountID,
+		UserID:     claims.UserID,
+		SessionID:  claims.SessionID,
+		RotationID: pendingRID,
+		ExpiresAt:  claims.ExpiresAt,
+	}
+	token, err := a.Tokens.Sign(TokenTypeSession, next)
+	if err != nil {
+		return err
+	}
+	SetSessionCookie(w, token, http.SameSiteStrictMode)
+	return nil
+}
+
+func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, sess *Session, rot RotationOutcome, carried bool, err error) {
+	claims, sess, carried, err = a.lookupSession(r)
+	if err != nil {
+		return claims, sess, rot, carried, err
+	}
+	rot, err = a.Store.CompareRotation(r.Context(), claims.SessionID, claims.RotationID)
+	if err != nil {
+		return claims, sess, rot, carried, err
+	}
+	if rot.Status == RotationReuse {
+		account, user := "", ""
+		if claims != nil {
+			account, user = claims.AccountID, claims.UserID
+		}
+		a.logSecurity(r, EventReuse, account, user)
+		a.notify(r, NotifyReuseDetected, account, user)
+		return claims, sess, rot, carried, ErrNoSession
+	}
+	return claims, sess, rot, carried, nil
+}
+
+func (a *Authenticator) lookupSession(r *http.Request) (claims *Claims, sess *Session, carried bool, err error) {
 	cookies := r.CookiesNamed(SessionCookieName)
 	carried = len(cookies) > 0
 	if len(cookies) != 1 {
-		return nil, carried, ErrNoSession
+		return nil, nil, carried, ErrNoSession
 	}
 	token := cookies[0].Value
 	claims, err = a.Tokens.Validate(token, TokenTypeSession)
 	if err != nil {
-		return nil, carried, err
+		return nil, nil, carried, err
 	}
-	_, err = a.Store.Check(r.Context(), claims.SessionID, claims.AccountID, claims.UserID)
+	sess, err = a.Store.Check(r.Context(), claims.SessionID, claims.AccountID, claims.UserID)
 	if err != nil {
-		return nil, carried, err
+		return claims, nil, carried, err
 	}
-	return claims, carried, nil
+	return claims, sess, carried, nil
 }
 
 func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bool) {
+	writeAuthChallenge(w, r, "/login", clearCookie)
+}
+
+func writeReauthRequired(w http.ResponseWriter, r *http.Request) {
+	writeAuthChallenge(w, r, "/reauth", false)
+}
+
+func writeAuthChallenge(w http.ResponseWriter, r *http.Request, path string, clearCookie bool) {
 	if clearCookie {
 		ClearSessionCookie(w)
 	}
 	setAuthCacheHeaders(w)
 
 	if isHTMXFragment(r) {
-		loc := loginLocation(nextFromHXCurrentURL(r.Header.Get(headerHXCurrentURL), r.Host))
+		loc := challengeLocation(path, nextFromHXCurrentURL(r.Header.Get(headerHXCurrentURL), r.Host))
 		w.Header().Set(headerHXRedirect, loc)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -101,10 +159,10 @@ func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bo
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		next := SafeNext(r.URL.RequestURI())
-		http.Redirect(w, r, loginLocation(next), http.StatusFound)
+		http.Redirect(w, r, challengeLocation(path, next), http.StatusFound)
 		return
 	}
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	http.Redirect(w, r, path, http.StatusSeeOther)
 }
 
 func isHTMXFragment(r *http.Request) bool {
@@ -144,13 +202,13 @@ func nextFromHXCurrentURL(raw, host string) string {
 	return safe
 }
 
-func loginLocation(next string) string {
+func challengeLocation(path, next string) string {
 	if next == "" {
-		return "/login"
+		return path
 	}
 	v := url.Values{}
 	v.Set("next", next)
-	return "/login?" + v.Encode()
+	return path + "?" + v.Encode()
 }
 
 func setAuthCacheHeaders(w http.ResponseWriter) {
