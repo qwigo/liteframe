@@ -147,11 +147,11 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 		return errors.New("auth: authenticator is not configured")
 	}
 	setAuthCacheHeaders(w)
-	if old := a.validSessionID(r); old != "" {
-		if err := a.Store.Revoke(r.Context(), old); err != nil {
+	if prev, _, _, err := a.lookupSession(r); err == nil && prev != nil {
+		if err := a.Store.Revoke(r.Context(), prev.SessionID); err != nil {
 			return err
 		}
-		a.logSecurity(r, EventRevocation, accountID, userID)
+		a.logSecurity(r, EventRevocation, prev.AccountID, prev.UserID)
 	}
 	plain, rec, err := a.Store.Create(r.Context(), CreateSession{
 		AccountID: accountID,
@@ -174,14 +174,6 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 	SetSessionCookie(w, token, sameSite)
 	http.Redirect(w, r, SafeNext(next), http.StatusSeeOther)
 	return nil
-}
-
-func (a *Authenticator) validSessionID(r *http.Request) string {
-	claims, _, _, err := a.lookupSession(r)
-	if err != nil || claims == nil {
-		return ""
-	}
-	return claims.SessionID
 }
 
 // LogoutHandler returns a POST-only logout handler. GET does not revoke

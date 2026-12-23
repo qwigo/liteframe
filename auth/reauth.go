@@ -79,7 +79,9 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 	next := r.FormValue("next")
 
-	acctKey := "acct:" + email
+	// Limit by the session user, not the form email, so another user's
+	// address is not locked out from this device's reauth attempts.
+	acctKey := "reauth:" + claims.AccountID + ":" + claims.UserID
 	ip := clientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), a.TrustedProxies)
 	ipk := "ip:" + ipKey(ip)
 
@@ -99,6 +101,7 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrInvalidCredentials) {
 			a.recordKey(acctKey, AccountFailureLimit)
 			a.recordKey(ipk, IPFailureLimit)
+			a.logSecurity(r, EventSignInFailure, claims.AccountID, claims.UserID)
 			writeInvalidCredentials(w)
 			return
 		}
@@ -109,6 +112,7 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 		accountID != sess.AccountID || userID != sess.UserID {
 		a.recordKey(acctKey, AccountFailureLimit)
 		a.recordKey(ipk, IPFailureLimit)
+		a.logSecurity(r, EventSignInFailure, claims.AccountID, claims.UserID)
 		writeInvalidCredentials(w)
 		return
 	}

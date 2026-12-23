@@ -23,15 +23,15 @@ func CoarseUserAgent(ua string) string {
 
 func coarseBrowser(ua string) string {
 	switch {
-	case strings.Contains(ua, "Edg/") || strings.Contains(ua, "Edge/"):
+	case strings.Contains(ua, "Edg/") || strings.Contains(ua, "Edge/") || strings.Contains(ua, "Edge "):
 		return "Edge"
 	case strings.Contains(ua, "OPR/") || strings.Contains(ua, "Opera"):
 		return "Opera"
-	case strings.Contains(ua, "Chrome/") || strings.Contains(ua, "CriOS/"):
+	case strings.Contains(ua, "Chrome/") || strings.Contains(ua, "CriOS/") || strings.Contains(ua, "Chrome "):
 		return "Chrome"
-	case strings.Contains(ua, "Firefox/") || strings.Contains(ua, "FxiOS/"):
+	case strings.Contains(ua, "Firefox/") || strings.Contains(ua, "FxiOS/") || strings.Contains(ua, "Firefox "):
 		return "Firefox"
-	case strings.Contains(ua, "Safari/"):
+	case strings.Contains(ua, "Safari/") || strings.Contains(ua, "Safari "):
 		return "Safari"
 	default:
 		return "Unknown"
@@ -64,21 +64,13 @@ func stripControl(s string) string {
 	}, s)
 }
 
-func sanitizeListedUA(ua string) string {
-	if strings.ContainsFunc(ua, func(r rune) bool {
-		return r < 0x20 || r == 0x7f || unicode.IsControl(r)
-	}) {
-		return CoarseUserAgent(ua)
-	}
-	return ua
-}
-
 // FlagCurrent marks the listing row whose PublicID matches currentPublicID
-// and sanitizes user-agent labels. Session IDs are never added.
+// and replaces user-agent values with coarse labels. Session IDs are never
+// added.
 func FlagCurrent(infos []SessionInfo, currentPublicID string) []SessionInfo {
 	out := make([]SessionInfo, len(infos))
 	for i, info := range infos {
-		info.UserAgent = sanitizeListedUA(info.UserAgent)
+		info.UserAgent = CoarseUserAgent(info.UserAgent)
 		info.Current = currentPublicID != "" && info.PublicID == currentPublicID
 		out[i] = info
 	}
@@ -116,9 +108,22 @@ func (a *Authenticator) RevokeSession(r *http.Request, publicID string) error {
 	if !ok {
 		return ErrNoSession
 	}
+	infos, err := a.Store.ListForUser(r.Context(), claims.AccountID, claims.UserID)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, info := range infos {
+		if info.PublicID == publicID {
+			found = true
+			break
+		}
+	}
 	if err := a.Store.RevokeByPublicID(r.Context(), claims.AccountID, claims.UserID, publicID); err != nil {
 		return err
 	}
-	a.logSecurity(r, EventRevocation, claims.AccountID, claims.UserID)
+	if found {
+		a.logSecurity(r, EventRevocation, claims.AccountID, claims.UserID)
+	}
 	return nil
 }

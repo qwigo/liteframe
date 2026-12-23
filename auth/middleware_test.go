@@ -444,6 +444,41 @@ func TestRequireLoginReuseClearsCookie(t *testing.T) {
 	}
 }
 
+type compareFailStore struct {
+	Store
+	err error
+}
+
+func (s compareFailStore) CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error) {
+	if s.err != nil {
+		return RotationOutcome{}, s.err
+	}
+	return s.Store.CompareRotation(ctx, plainSessionID, rid)
+}
+
+func TestRequireLoginCompareRotationErrorFailClosed(t *testing.T) {
+	a, store := testAuth(t, nil)
+	_, token := issueSession(t, a, store, "acct_1", "user_1")
+	a.Store = compareFailStore{Store: store, err: errors.New("boom")}
+	called := false
+	h := a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if called {
+		t.Fatal("handler called")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("Set-Cookie = %q, want absent", rec.Header().Get("Set-Cookie"))
+	}
+}
+
 func TestAuthenticatorHasNoClaimsField(t *testing.T) {
 	rt := reflect.TypeOf(Authenticator{})
 	claims := reflect.TypeOf((*Claims)(nil))

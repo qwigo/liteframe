@@ -69,10 +69,6 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if rot.Status == RotationReuse {
-			writeUnauthenticated(w, r, carried)
-			return
-		}
 		if rot.IssuePendingToken {
 			if err := a.writePendingCookie(w, claims, rot.PendingRID); err != nil {
 				w.WriteHeader(http.StatusServiceUnavailable)

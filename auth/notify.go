@@ -144,6 +144,6 @@ func (a *Authenticator) notify(r *http.Request, event NotifyEvent, accountID, us
 		err = a.Notifier.ProviderLinked(ctx, accountID, userID, meta)
 	}
 	if err != nil {
-		a.logf("auth: notifier failed")
+		a.logf("auth: notifier failed: %v", err)
 	}
 }

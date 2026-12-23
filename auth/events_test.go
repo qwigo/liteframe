@@ -9,6 +9,19 @@ import (
 	"testing"
 )
 
+func TestSecurityLoggerStripsControlChars(t *testing.T) {
+	var buf bytes.Buffer
+	l := &SecurityLogger{Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	l.Event(EventReuse, "acct\n_x", "user\n_y", "203.0.113.5\nINJECT", "Mozilla\nINJECTED")
+	out := buf.String()
+	for _, line := range strings.Split(out, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "INJECT" || trim == "INJECTED" || trim == "_x" || trim == "_y" {
+			t.Fatalf("control chars injected a log line: %q", line)
+		}
+	}
+}
+
 func TestSecurityEventFields(t *testing.T) {
 	a, _ := testAuth(t, nil)
 	var buf bytes.Buffer

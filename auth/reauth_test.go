@@ -295,3 +295,28 @@ func TestReauthRateLimit(t *testing.T) {
 		t.Fatalf("status = %d, want 429", rec.Code)
 	}
 }
+
+func TestReauthOtherUserEmailDoesNotLockTheirLogin(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuth(t, clock)
+	a.Verifier = tableVerifier{
+		"a@example.test": {accountID: "acct_1", userID: "user_a", password: "pw-a"},
+		"b@example.test": {accountID: "acct_1", userID: "user_b", password: "pw-b"},
+	}
+	_, token := issueSession(t, a, store, "acct_1", "user_a")
+	for i := 0; i < AccountFailureLimit; i++ {
+		req := reauthRequest("/", "b@example.test", "pw-b", token)
+		rec := httptest.NewRecorder()
+		a.ReauthHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+	req := loginRequest("/", "b@example.test", "pw-b")
+	rec := httptest.NewRecorder()
+	a.LoginHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("B login status = %d, want 303 (not locked by A's reauth)", rec.Code)
+	}
+}

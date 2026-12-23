@@ -146,11 +146,8 @@ func TestReuseLogOmitsSecretsAndStripsControlChars(t *testing.T) {
 	h.ServeHTTP(recw, req)
 
 	out := buf.String()
-	if !strings.Contains(out, "event=reuse") && !strings.Contains(out, `event=reuse`) {
-		// slog text handler quotes values; accept either form
-		if !strings.Contains(out, "reuse") {
-			t.Fatalf("log missing reuse event: %s", out)
-		}
+	if !strings.Contains(out, "reuse") {
+		t.Fatalf("log missing reuse event: %s", out)
 	}
 	if !strings.Contains(out, "acct_1") || !strings.Contains(out, "user_1") {
 		t.Fatalf("log missing account/user: %s", out)

@@ -20,11 +20,36 @@ const (
 	EventRateLimited = "rate_limited"
 )
 
-func (a *Authenticator) logger() *slog.Logger {
-	if a != nil && a.Logger != nil {
-		return a.Logger
+// SecurityLogger writes structured security events. Request-derived
+// values must already have control characters stripped. Session IDs,
+// tokens, and cookies must not be passed as fields.
+type SecurityLogger struct {
+	Logger *slog.Logger
+}
+
+func (l *SecurityLogger) logger() *slog.Logger {
+	if l != nil && l.Logger != nil {
+		return l.Logger
 	}
 	return slog.Default()
+}
+
+// Event logs event, account, user, client address, and user-agent.
+func (l *SecurityLogger) Event(event, accountID, userID, addr, ua string) {
+	l.logger().Info("auth event",
+		slog.String("event", event),
+		slog.String("account_id", stripControl(accountID)),
+		slog.String("user_id", stripControl(userID)),
+		slog.String("addr", stripControl(addr)),
+		slog.String("ua", stripControl(ua)),
+	)
+}
+
+func (a *Authenticator) security() *SecurityLogger {
+	if a == nil {
+		return &SecurityLogger{}
+	}
+	return &SecurityLogger{Logger: a.Logger}
 }
 
 func (a *Authenticator) logSecurity(r *http.Request, event, accountID, userID string) {
@@ -32,11 +57,5 @@ func (a *Authenticator) logSecurity(r *http.Request, event, accountID, userID st
 	if a != nil {
 		meta = a.eventMeta(r)
 	}
-	a.logger().Info("auth event",
-		slog.String("event", event),
-		slog.String("account_id", stripControl(accountID)),
-		slog.String("user_id", stripControl(userID)),
-		slog.String("addr", meta.Addr),
-		slog.String("ua", meta.UA),
-	)
+	a.security().Event(event, accountID, userID, meta.Addr, meta.UA)
 }

@@ -80,7 +80,7 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 		CreatedAt:      now,
 		LastSeenAt:     now,
 		LastFullSignIn: now,
-		UserAgent:      in.UserAgent,
+		UserAgent:      CoarseUserAgent(in.UserAgent),
 		Rotation: RotationState{
 			CurrentID: rand.Text(),
 			CurrentAt: now,

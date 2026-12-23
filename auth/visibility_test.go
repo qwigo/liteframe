@@ -20,6 +20,7 @@ func TestCoarseUserAgent(t *testing.T) {
 		{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Safari on macOS"},
 		{"", ""},
 		{"Mozilla/5.0 (Linux) secret\nSet-Cookie: x=1 Chrome/120.0", "Chrome on Linux"},
+		{"Chrome on Linux", "Chrome on Linux"},
 	}
 	for _, tc := range cases {
 		got := CoarseUserAgent(tc.in)
@@ -136,7 +137,7 @@ func TestRevokeByPublicIDDoesNotRevokeOtherUser(t *testing.T) {
 	clock := &FakeClock{}
 	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
 	store := NewMemoryStore(clock, 0, 0, nil)
-	plainA, recA, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	plainA, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +154,6 @@ func TestRevokeByPublicIDDoesNotRevokeOtherUser(t *testing.T) {
 	if _, err := store.Check(ctx, plainA, "acct_1", "user_a"); err != nil {
 		t.Fatal(err)
 	}
-	_ = recA
 }
 
 func TestCompleteLoginStoresCoarseUserAgent(t *testing.T) {
