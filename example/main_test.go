@@ -45,6 +45,7 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"LoginHandler",
 		"LogoutHandler",
 		"ClaimsFromContext",
+		"ListSessions",
 		"PasswordVerifier",
 	} {
 		if !strings.Contains(src, name) {

@@ -79,6 +79,17 @@ func main() {
 	mux.Handle("POST /settings/email", authn.RequireLogin(authn.RequireRecentAuth(0, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
 	}))))
+	mux.Handle("GET /sessions", authn.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		infos, err := authn.ListSessions(r)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(infos); err != nil {
+			return
+		}
+	})))
 
 	handler, err := auth.Protect(mux, cfg.OriginConfig())
 	if err != nil {

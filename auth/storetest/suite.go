@@ -37,6 +37,7 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("mismatch_timeouts_disabled", func(t *testing.T) { testCheckRejects(t, newStore) })
 	t.Run("last_seen", func(t *testing.T) { testLastSeen(t, newStore) })
 	t.Run("revoke", func(t *testing.T) { testRevoke(t, newStore) })
+	t.Run("revoke_by_public_id", func(t *testing.T) { testRevokeByPublicID(t, newStore) })
 	t.Run("list", func(t *testing.T) { testList(t, newStore) })
 	t.Run("list_omits_expired", func(t *testing.T) { testListOmitsExpired(t, newStore) })
 	t.Run("create_rejects_empty_ids", func(t *testing.T) { testCreateRejectsEmptyIDs(t, newStore) })
@@ -267,6 +268,46 @@ func testRevoke(t *testing.T, newStore Factory) {
 	}
 	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
 		t.Fatalf("Check(B1 after A's sign-out-everywhere) error = %v, want nil", err)
+	}
+}
+
+func testRevokeByPublicID(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := newStore(t, clock, 0, 0, nil)
+
+	a1, recA1, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, recA2, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_a", recA1.PublicID); err != nil {
+		t.Fatalf("RevokeByPublicID(A1) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a1, "acct_1", "user_a"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check(revoked A1 by public ID) error = %v, want ErrNoSession", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("Check(A2) error = %v, want nil", err)
+	}
+	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
+		t.Fatalf("Check(B1) error = %v, want nil", err)
+	}
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_b", recA2.PublicID); err != nil {
+		t.Fatalf("cross-user RevokeByPublicID error = %v", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("A2 revoked by user_b public ID: %v", err)
 	}
 }
 

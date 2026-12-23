@@ -149,6 +149,7 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 	plain, rec, err := a.Store.Create(r.Context(), CreateSession{
 		AccountID: accountID,
 		UserID:    userID,
+		UserAgent: CoarseUserAgent(r.UserAgent()),
 	})
 	if err != nil {
 		return err

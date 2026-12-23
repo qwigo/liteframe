@@ -46,9 +46,9 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 }
 
 // FailNext makes the next Create, Check, CompareRotation, Revoke,
-// RevokeAllForUser, or ListForUser call return err. Used by middleware
-// tests to prove fail-closed 503 handling. A nil err clears a pending
-// failure.
+// RevokeAllForUser, RevokeByPublicID, or ListForUser call return err.
+// Used by middleware tests to prove fail-closed 503 handling. A nil err
+// clears a pending failure.
 func (s *MemoryStore) FailNext(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -80,6 +80,7 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 		CreatedAt:      now,
 		LastSeenAt:     now,
 		LastFullSignIn: now,
+		UserAgent:      in.UserAgent,
 		Rotation: RotationState{
 			CurrentID: rand.Text(),
 			CurrentAt: now,
@@ -212,6 +213,30 @@ func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
 		return err
 	}
 	delete(s.sessions, hashSessionID(plainSessionID))
+	return nil
+}
+
+// RevokeByPublicID deletes the session with publicID for this account/user.
+// Unknown IDs and IDs that belong to another user succeed without error so
+// listing UIs can retry. It never looks up a session by its secret ID.
+func (s *MemoryStore) RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
+	if publicID == "" {
+		return nil
+	}
+	for h, rec := range s.sessions {
+		if rec.PublicID == publicID && rec.AccountID == accountID && rec.UserID == userID {
+			delete(s.sessions, h)
+			return nil
+		}
+	}
 	return nil
 }
 

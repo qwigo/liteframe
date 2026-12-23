@@ -22,6 +22,7 @@ type Store interface {
 	CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error)
 	Revoke(ctx context.Context, plainSessionID string) error
 	RevokeAllForUser(ctx context.Context, accountID, userID string) error
+	RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error
 	ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error)
 }
 
@@ -30,6 +31,9 @@ type Store interface {
 type CreateSession struct {
 	AccountID string
 	UserID    string
+	// UserAgent is a coarse browser/OS label (see CoarseUserAgent), not
+	// the raw header.
+	UserAgent string
 }
 
 // SessionInfo is a listing DTO for the active-sessions page. It never includes
