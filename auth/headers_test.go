@@ -70,6 +70,32 @@ func TestLogoutResponseHasCSP(t *testing.T) {
 	assertSecurityHeaders(t, rec)
 }
 
+func TestLoginSuccessResponseHasCSP(t *testing.T) {
+	a, _ := testAuth(t, nil)
+	a.Verifier = &stubVerifier{accountID: "acct_1", userID: "user_1"}
+	req := loginRequest("/", "user@example.test", "pw")
+	rec := httptest.NewRecorder()
+	SecurityHeaders(a.LoginHandler()).ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	assertSecurityHeaders(t, rec)
+}
+
+func TestProtectForbiddenHasSecurityHeaders(t *testing.T) {
+	h := mustProtect(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), OriginConfig{})
+	req := originRequest(http.MethodPost, "https://example.test/login")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	assertSecurityHeaders(t, rec)
+}
+
 func TestHTMXConfigMetaJSON(t *testing.T) {
 	html := HTMXConfigMeta()
 	if !strings.Contains(html, `name="htmx-config"`) {
@@ -164,7 +190,7 @@ func TestHeadersSourceHasNoUnsafeInlineOrEval(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(data)
-	for _, banned := range []string{"unsafe-inline", "unsafe-eval"} {
+	for _, banned := range []string{"unsafe-inline", "unsafe-eval", "nonce-"} {
 		if strings.Contains(src, banned) {
 			t.Fatalf("headers.go contains %q", banned)
 		}

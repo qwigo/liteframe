@@ -39,16 +39,24 @@ func NewTenantStore() *TenantStore {
 	return &TenantStore{docs: make(map[resourceKey]*Resource)}
 }
 
-func (s *TenantStore) key(scope auth.AccountScope, resourceID string) resourceKey {
-	return resourceKey{accountID: scope.AccountID(), resourceID: resourceID}
+func (s *TenantStore) key(scope auth.AccountScope, resourceID string) (resourceKey, bool) {
+	accountID := scope.AccountID()
+	if accountID == "" || resourceID == "" {
+		return resourceKey{}, false
+	}
+	return resourceKey{accountID: accountID, resourceID: resourceID}, true
 }
 
 // Get looks up resourceID inside the caller's account. A miss, including
-// another tenant's id, returns ErrNotFound.
+// another tenant's id or an empty scope, returns ErrNotFound.
 func (s *TenantStore) Get(scope auth.AccountScope, resourceID string) (*Resource, error) {
+	key, ok := s.key(scope, resourceID)
+	if !ok {
+		return nil, ErrNotFound
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	doc, ok := s.docs[s.key(scope, resourceID)]
+	doc, ok := s.docs[key]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -58,13 +66,14 @@ func (s *TenantStore) Get(scope auth.AccountScope, resourceID string) (*Resource
 
 // Put creates or replaces a document in the caller's account.
 func (s *TenantStore) Put(scope auth.AccountScope, resourceID, body string) (*Resource, error) {
-	if scope.AccountID() == "" || resourceID == "" {
+	key, ok := s.key(scope, resourceID)
+	if !ok {
 		return nil, ErrNotFound
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc := &Resource{ID: resourceID, Body: body}
-	s.docs[s.key(scope, resourceID)] = doc
+	s.docs[key] = doc
 	cp := *doc
 	return &cp, nil
 }
@@ -72,9 +81,13 @@ func (s *TenantStore) Put(scope auth.AccountScope, resourceID, body string) (*Re
 // Update replaces the body of an existing document in the caller's
 // account. Another tenant's id is ErrNotFound.
 func (s *TenantStore) Update(scope auth.AccountScope, resourceID, body string) (*Resource, error) {
+	key, ok := s.key(scope, resourceID)
+	if !ok {
+		return nil, ErrNotFound
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	doc, ok := s.docs[s.key(scope, resourceID)]
+	doc, ok := s.docs[key]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -86,9 +99,12 @@ func (s *TenantStore) Update(scope auth.AccountScope, resourceID, body string) (
 // Delete removes a document in the caller's account. Another tenant's
 // id is ErrNotFound.
 func (s *TenantStore) Delete(scope auth.AccountScope, resourceID string) error {
+	key, ok := s.key(scope, resourceID)
+	if !ok {
+		return ErrNotFound
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := s.key(scope, resourceID)
 	if _, ok := s.docs[key]; !ok {
 		return ErrNotFound
 	}
@@ -111,10 +127,27 @@ func writeTenantError(w http.ResponseWriter, err error) {
 	w.WriteHeader(http.StatusServiceUnavailable)
 }
 
-func (s *TenantStore) serveGet(w http.ResponseWriter, r *http.Request) {
+func requestScope(w http.ResponseWriter, r *http.Request) (auth.AccountScope, bool) {
 	scope, ok := auth.ScopeFromContext(r.Context())
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return auth.AccountScope{}, false
+	}
+	return scope, true
+}
+
+func readLimitedBody(w http.ResponseWriter, r *http.Request) (string, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return "", false
+	}
+	return string(body), true
+}
+
+func (s *TenantStore) serveGet(w http.ResponseWriter, r *http.Request) {
+	scope, ok := requestScope(w, r)
+	if !ok {
 		return
 	}
 	doc, err := s.Get(scope, r.PathValue("id"))
@@ -127,17 +160,15 @@ func (s *TenantStore) serveGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *TenantStore) servePut(w http.ResponseWriter, r *http.Request) {
-	scope, ok := auth.ScopeFromContext(r.Context())
+	scope, ok := requestScope(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	body, ok := readLimitedBody(w, r)
+	if !ok {
 		return
 	}
-	if _, err := s.Put(scope, r.PathValue("id"), string(body)); err != nil {
+	if _, err := s.Put(scope, r.PathValue("id"), body); err != nil {
 		writeTenantError(w, err)
 		return
 	}
@@ -145,17 +176,15 @@ func (s *TenantStore) servePut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *TenantStore) servePatch(w http.ResponseWriter, r *http.Request) {
-	scope, ok := auth.ScopeFromContext(r.Context())
+	scope, ok := requestScope(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	body, ok := readLimitedBody(w, r)
+	if !ok {
 		return
 	}
-	if _, err := s.Update(scope, r.PathValue("id"), string(body)); err != nil {
+	if _, err := s.Update(scope, r.PathValue("id"), body); err != nil {
 		writeTenantError(w, err)
 		return
 	}
@@ -163,9 +192,8 @@ func (s *TenantStore) servePatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *TenantStore) serveDelete(w http.ResponseWriter, r *http.Request) {
-	scope, ok := auth.ScopeFromContext(r.Context())
+	scope, ok := requestScope(w, r)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if err := s.Delete(scope, r.PathValue("id")); err != nil {

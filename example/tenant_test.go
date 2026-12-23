@@ -60,6 +60,34 @@ func TestTenantStoreIsolation(t *testing.T) {
 	}
 }
 
+func TestTenantStoreEmptyScopeIsNotFound(t *testing.T) {
+	store := NewTenantStore()
+	a := scope(t, "acct_a")
+	if _, err := store.Put(a, "doc1", "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	zero := auth.AccountScope{}
+	if _, err := store.Put(zero, "doc1", "hack"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Put(empty scope) err = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Get(zero, "doc1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(empty scope) err = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Update(zero, "doc1", "hack"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Update(empty scope) err = %v, want ErrNotFound", err)
+	}
+	if err := store.Delete(zero, "doc1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete(empty scope) err = %v, want ErrNotFound", err)
+	}
+	got, err := store.Get(a, "doc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Body != "alpha" {
+		t.Fatalf("body = %q after empty-scope writes, want alpha", got.Body)
+	}
+}
+
 func TestTenantStoreSameIDDoesNotLeak(t *testing.T) {
 	store := NewTenantStore()
 	a := scope(t, "acct_a")

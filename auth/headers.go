@@ -1,9 +1,6 @@
 package auth
 
-import (
-	"encoding/json"
-	"net/http"
-)
+import "net/http"
 
 // ContentSecurityPolicy is the spec §14 CSP. Hosts must not loosen
 // script-src or style-src, and must not add script nonces (HTMX can
@@ -24,29 +21,14 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// htmxConfig is the HTMX 2 settings the spec requires. Hosts include
-// HTMXConfigMeta in the base layout as a static snippet.
-type htmxConfig struct {
-	SelfRequestsOnly       bool `json:"selfRequestsOnly"`
-	AllowEval              bool `json:"allowEval"`
-	AllowScriptTags        bool `json:"allowScriptTags"`
-	IncludeIndicatorStyles bool `json:"includeIndicatorStyles"`
-	HistoryCacheSize       int  `json:"historyCacheSize"`
-	RefreshOnHistoryMiss   bool `json:"refreshOnHistoryMiss"`
-}
+// HTMXConfigJSON is the HTMX 2 settings object the spec requires.
+const HTMXConfigJSON = `{"selfRequestsOnly":true,"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"refreshOnHistoryMiss":true}`
 
 // HTMXConfigMeta returns a <meta name="htmx-config"> tag for the host
-// base layout. The JSON is a library constant, not user content. Hosts
-// should write the string into the layout as a static include. Do not
-// pass user-supplied HTML through template.HTML.
+// base layout. The JSON is a library constant, not user content. Copy
+// the string into the layout HTML; do not interpolate it through
+// html/template's default escaping (that would turn the tag into text).
+// Do not pass user-supplied HTML through template.HTML.
 func HTMXConfigMeta() string {
-	raw, _ := json.Marshal(htmxConfig{
-		SelfRequestsOnly:       true,
-		AllowEval:              false,
-		AllowScriptTags:        false,
-		IncludeIndicatorStyles: false,
-		HistoryCacheSize:       0,
-		RefreshOnHistoryMiss:   true,
-	})
-	return `<meta name="htmx-config" content='` + string(raw) + `'>`
+	return `<meta name="htmx-config" content='` + HTMXConfigJSON + `'>`
 }

@@ -29,8 +29,8 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 ## Example wiring
 
 `example/main.go` constructs `TokenService`, an in-memory session store,
-`Protect` (cross-origin protection around the whole mux), `SecurityHeaders`
-(inside Protect), `RequireLogin`,
+`Protect` (cross-origin protection and SecurityHeaders around the whole
+mux), `RequireLogin`,
 `RequireRecentAuth` on a stub `/settings/email`, POST `/login`, `/logout`,
 and `/reauth`, GET `/sessions`, and optional Google/Microsoft OAuth from:
 
@@ -67,8 +67,9 @@ values. Hosts implement `PasswordVerifier` and `Notifier`, and render
 `/login` and `/reauth`; liteframe does not ship those pages or a user table.
 
 The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
-no `Domain`). Wrap the application with `auth.Protect`; enable HSTS in
-production via `Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
+no `Domain`). Wrap the application with `auth.Protect` (that wrapper
+also sets SecurityHeaders); enable HSTS in production via
+`Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
 `AddInsecureBypassPattern`. Protected handlers read IDs from
 `ClaimsFromContext`, never from query or form. Tenant data access takes
 `auth.AccountScope` from `ScopeFromContext` (validated claims only) and
@@ -92,9 +93,10 @@ only; never pass user content through `template.HTML`, `template.JS`,
 sanitizer; that is a host duty for any user HTML the host chooses to
 render.
 
-Include `auth.HTMXConfigMeta()` in the base layout as a static snippet
-(`historyCacheSize` is 0, `allowEval` and `allowScriptTags` are false,
-`selfRequestsOnly` is true).
+Copy `auth.HTMXConfigMeta()` into the base layout as a static HTML
+snippet (`historyCacheSize` is 0, `allowEval` and `allowScriptTags` are
+false, `selfRequestsOnly` is true). Do not interpolate it through
+`html/template` default escaping, which would render the tag as text.
 
 ### Outstanding browser tests
 

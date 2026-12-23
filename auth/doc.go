@@ -2,8 +2,9 @@
 //
 // Session tokens are stored in the __Host-session cookie. Protect wraps the
 // whole application with http.NewCrossOriginProtection and optional HSTS.
-// SecurityHeaders (applied inside Protect) sets the spec CSP and related
-// headers on every response, including login and logout. RequireLogin
+// Protect applies SecurityHeaders outside CrossOriginProtection so the
+// spec CSP and related headers are present on every response, including
+// login, logout, and COP 403 rejections. RequireLogin
 // validates the cookie JWT, checks the session record, compares the
 // rotation ID, and stores claims on the request context. LoginHandler,
 // LogoutHandler, and ReauthHandler create and revoke sessions; they do

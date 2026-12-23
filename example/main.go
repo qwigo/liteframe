@@ -30,12 +30,12 @@
 // Missing or invalid settings are fatal: the process must not start with
 // a half-configured service.
 //
-// Protect wraps the whole application, including /login and /logout. Set
-// Config.EnableHSTS in production (COP depends on HTTPS). TrustedOrigins
-// stays empty unless the host lists extra origins explicitly. Apply
-// SecurityHeaders inside Protect so every response, including login and
-// logout, carries the spec CSP. Hosts include HTMXConfigMeta in the base
-// layout; do not loosen script-src or style-src, and do not add script nonces.
+// Protect wraps the whole application, including /login and /logout, and
+// applies SecurityHeaders so COP 403s still carry CSP. Set Config.EnableHSTS
+// in production (COP depends on HTTPS). TrustedOrigins stays empty unless
+// the host lists extra origins explicitly. Hosts copy HTMXConfigMeta into
+// the base layout; do not loosen script-src or style-src, and do not add
+// script nonces.
 //
 // This example does not ship a login HTML page or user table. Hosts render
 // /login and implement PasswordVerifier and IdentityLookup persistence.
@@ -118,7 +118,7 @@ func main() {
 	docs := NewTenantStore()
 	mountDocs(mux, authn, docs)
 
-	handler, err := auth.Protect(auth.SecurityHeaders(mux), cfg.OriginConfig())
+	handler, err := auth.Protect(mux, cfg.OriginConfig())
 	if err != nil {
 		log.Fatal(err)
 	}
