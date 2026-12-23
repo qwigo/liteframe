@@ -51,8 +51,8 @@ type Authenticator struct {
 }
 
 // RequireLogin wraps next so that only requests with a valid session JWT
-// and a live store record proceed. Check order: token, session, rotation,
-// (device later).
+// and a live store record proceed. Check order: token, session, device
+// binding, rotation.
 func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setAuthCacheHeaders(w)
@@ -62,6 +62,10 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 		}
 		claims, sess, rot, carried, err := a.authenticate(r)
 		if err != nil {
+			if errors.Is(err, errBoundCookieRequired) {
+				writeUnauthenticated(w, r, false)
+				return
+			}
 			if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
 				writeUnauthenticated(w, r, carried)
 				return
@@ -102,6 +106,9 @@ func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, sess *Ses
 	if err != nil {
 		return claims, sess, rot, carried, err
 	}
+	if err = a.requireDeviceBinding(r, claims, sess); err != nil {
+		return claims, sess, rot, carried, err
+	}
 	rot, err = a.Store.CompareRotation(r.Context(), claims.SessionID, claims.RotationID)
 	if err != nil {
 		return claims, sess, rot, carried, err
@@ -134,6 +141,28 @@ func (a *Authenticator) lookupSession(r *http.Request) (claims *Claims, sess *Se
 		return claims, nil, carried, err
 	}
 	return claims, sess, carried, nil
+}
+
+func (a *Authenticator) requireDeviceBinding(r *http.Request, claims *Claims, sess *Session) error {
+	if sess == nil || len(sess.Device.PublicKey) == 0 {
+		return nil
+	}
+	now := a.Tokens.clock.Now()
+	if now.Sub(sess.Device.BoundAt) <= boundGracePeriod {
+		return nil
+	}
+	raw, ok := ReadBoundCookie(r)
+	if !ok {
+		return errBoundCookieRequired
+	}
+	bound, err := a.Tokens.Validate(raw, TokenTypeSessionBound)
+	if err != nil {
+		return errBoundCookieRequired
+	}
+	if bound.AccountID != claims.AccountID || bound.UserID != claims.UserID || bound.SessionID != claims.SessionID {
+		return errBoundCookieRequired
+	}
+	return nil
 }
 
 func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bool) {

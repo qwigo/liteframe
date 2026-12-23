@@ -486,6 +486,132 @@ func TestDBSCRefreshDoesNotIssuePending(t *testing.T) {
 	}
 }
 
+func TestRequireLoginBoundSessionNeedsCookieAfterGrace(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	clock.Advance(31 * time.Second)
+
+	rec := hitProtected(t, a, token)
+	if rec.Code == http.StatusOK {
+		t.Fatal("session cookie alone succeeded after grace, want unauthenticated")
+	}
+	assertNoClearCookie(t, rec)
+	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); err != nil {
+		t.Fatalf("session revoked on bound failure: %v", err)
+	}
+}
+
+func TestRequireLoginBoundGraceAllowsSessionAlone(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	clock.Advance(29 * time.Second)
+
+	rec := hitProtected(t, a, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 inside 30s grace", rec.Code)
+	}
+}
+
+func TestRequireLoginStolenPairExpires(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	bound := cookieNamed(t, reg, BoundCookieName)
+	clock.Advance(11 * time.Minute)
+
+	rec := hitProtectedWithBound(t, a, token, bound.Value)
+	if rec.Code == http.StatusOK {
+		t.Fatal("expired bound cookie succeeded, want unauthenticated")
+	}
+	assertNoClearCookie(t, rec)
+	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); err != nil {
+		t.Fatalf("session revoked: %v", err)
+	}
+}
+
+func TestRequireLoginSessionTokenAsBoundRefused(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	clock.Advance(31 * time.Second)
+
+	rec := hitProtectedWithBound(t, a, token, token)
+	if rec.Code == http.StatusOK {
+		t.Fatal("session token as bound cookie succeeded")
+	}
+	assertNoClearCookie(t, rec)
+}
+
+func TestRequireLoginSkippedHeaderDoesNotGrantAccess(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	clock.Advance(31 * time.Second)
+
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.Header.Set(headerSecureSessionSkipped, "1")
+	rec := httptest.NewRecorder()
+	protected(a).ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK {
+		t.Fatal("Secure-Session-Skipped granted access")
+	}
+	assertNoClearCookie(t, rec)
+}
+
+func TestRequireLoginUnboundSessionNeedsNoBoundCookie(t *testing.T) {
+	a, store := testAuth(t, nil)
+	_, token := issueSession(t, a, store, "acct_1", "user_1")
+	rec := hitProtected(t, a, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unbound session status = %d, want 200", rec.Code)
+	}
+}
+
+func TestRequireLoginValidBoundCookieSucceeds(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	bound := cookieNamed(t, reg, BoundCookieName)
+	clock.Advance(31 * time.Second)
+	rec := hitProtectedWithBound(t, a, token, bound.Value)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 with valid bound cookie", rec.Code)
+	}
+}
+
 func TestRegisterProofVerifies(t *testing.T) {
 	priv := mustP256(t)
 	proof := signDBSCProof(t, priv, "challenge-1", true, jwt.SigningMethodES256, "dbsc+jwt")
@@ -623,6 +749,40 @@ func doDBSCRegister(t *testing.T, a *Authenticator, sessionToken, proof string) 
 	rec := httptest.NewRecorder()
 	a.DBSCRegisterHandler().ServeHTTP(rec, req)
 	return rec
+}
+
+func protected(a *Authenticator) http.Handler {
+	return a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+}
+
+func hitProtected(t *testing.T, a *Authenticator, sessionToken string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sessionToken})
+	rec := httptest.NewRecorder()
+	protected(a).ServeHTTP(rec, req)
+	return rec
+}
+
+func hitProtectedWithBound(t *testing.T, a *Authenticator, sessionToken, boundToken string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: sessionToken})
+	req.AddCookie(&http.Cookie{Name: BoundCookieName, Value: boundToken})
+	rec := httptest.NewRecorder()
+	protected(a).ServeHTTP(rec, req)
+	return rec
+}
+
+func assertNoClearCookie(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if (c.Name == SessionCookieName || c.Name == BoundCookieName) && c.MaxAge < 0 {
+			t.Fatalf("cleared cookie %s", c.Name)
+		}
+	}
 }
 
 func parseChallengeValue(t *testing.T, header string) string {

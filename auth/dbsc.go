@@ -42,6 +42,8 @@ const (
 	boundCookieAttributes = "Path=/; Secure; HttpOnly; SameSite=Strict"
 )
 
+var errBoundCookieRequired = errors.New("auth: bound cookie required")
+
 func formatRegistrationHeader(challenge string) string {
 	return `(ES256);path="` + DBSCRegisterPath + `";challenge=` + strconv.Quote(challenge)
 }
