@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -351,6 +352,140 @@ func TestDBSCRegisterWrongProofUnauthorized(t *testing.T) {
 	}
 }
 
+func TestDBSCRefreshMissingProofForbidden(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	sess, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.test"+DBSCRefreshPath, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.Header.Set(headerSecSecureSessionID, strconv.Quote(sess.Device.Identifier))
+	rec := httptest.NewRecorder()
+	a.DBSCRefreshHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	got := rec.Header().Get(headerSecureSessionChallenge)
+	if got == "" {
+		t.Fatal("missing Secure-Session-Challenge")
+	}
+	if !strings.Contains(got, strconv.Quote(sess.Device.Identifier)) {
+		t.Fatalf("challenge header = %q, want id %q", got, sess.Device.Identifier)
+	}
+}
+
+func TestDBSCRefreshWrongSessionIDUnauthorized(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	_, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://example.test"+DBSCRefreshPath, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.Header.Set(headerSecSecureSessionID, strconv.Quote("not-the-id"))
+	req.Header.Set(headerSecureSessionResponse, `"`+signDBSCProof(t, priv, "x", false, jwt.SigningMethodES256, dbscProofTyp)+`"`)
+	rec := httptest.NewRecorder()
+	a.DBSCRefreshHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func TestDBSCRefreshValidProofSetsBoundCookie(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	sess, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshCh := parseChallengeValue(t, reg.Header().Get(headerSecureSessionChallenge))
+	before := snapshotRotation(sess)
+
+	proof := signDBSCProof(t, priv, refreshCh, false, jwt.SigningMethodES256, dbscProofTyp)
+	req := httptest.NewRequest(http.MethodPost, "https://example.test"+DBSCRefreshPath, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.Header.Set(headerSecSecureSessionID, strconv.Quote(sess.Device.Identifier))
+	req.Header.Set(headerSecureSessionResponse, `"`+proof+`"`)
+	rec := httptest.NewRecorder()
+	a.DBSCRefreshHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("refresh response has Access-Control-Allow-Origin")
+	}
+	bound := cookieNamed(t, rec, BoundCookieName)
+	if _, err := a.Tokens.Validate(bound.Value, TokenTypeSessionBound); err != nil {
+		t.Fatalf("bound cookie: %v", err)
+	}
+	after, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotationChanged(before, after.Rotation) {
+		t.Fatalf("rotation changed: before=%+v after=%+v", before, after.Rotation)
+	}
+}
+
+func TestDBSCRefreshDoesNotIssuePending(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token, priv, ch := boundSession(t, a, store)
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register status = %d", reg.Code)
+	}
+	clock.Advance(RotationInterval)
+	sess, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Rotation.PendingID != "" {
+		t.Fatal("pending rid already set before refresh")
+	}
+	refreshCh, err := store.AddChallenge(context.Background(), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := signDBSCProof(t, priv, refreshCh, false, jwt.SigningMethodES256, dbscProofTyp)
+	req := httptest.NewRequest(http.MethodPost, "https://example.test"+DBSCRefreshPath, nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.Header.Set(headerSecSecureSessionID, strconv.Quote(sess.Device.Identifier))
+	req.Header.Set(headerSecureSessionResponse, `"`+proof+`"`)
+	rec := httptest.NewRecorder()
+	a.DBSCRefreshHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	after, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Rotation.PendingID != "" {
+		t.Fatalf("refresh created pending rid %q", after.Rotation.PendingID)
+	}
+}
+
 func TestRegisterProofVerifies(t *testing.T) {
 	priv := mustP256(t)
 	proof := signDBSCProof(t, priv, "challenge-1", true, jwt.SigningMethodES256, "dbsc+jwt")
@@ -488,6 +623,18 @@ func doDBSCRegister(t *testing.T, a *Authenticator, sessionToken, proof string) 
 	rec := httptest.NewRecorder()
 	a.DBSCRegisterHandler().ServeHTTP(rec, req)
 	return rec
+}
+
+func parseChallengeValue(t *testing.T, header string) string {
+	t.Helper()
+	if header == "" {
+		t.Fatal("empty Secure-Session-Challenge")
+	}
+	s, err := strconv.Unquote(strings.SplitN(header, ";", 2)[0])
+	if err != nil || s == "" {
+		t.Fatalf("challenge header = %q", header)
+	}
+	return s
 }
 
 func hasExcludePath(rules []dbscScopeRule, path string) bool {

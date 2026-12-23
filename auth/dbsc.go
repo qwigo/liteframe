@@ -163,6 +163,80 @@ func (a *Authenticator) serveDBSCRegister(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(dbscRegistrationBody(identifier))
 }
 
+// DBSCRefreshHandler returns a POST-only handler that issues a new bound
+// cookie when the proof matches the stored device key. Missing or invalid
+// proofs are 403 with a fresh challenge. Rotation IDs are not changed.
+func (a *Authenticator) DBSCRefreshHandler() http.Handler {
+	return http.HandlerFunc(a.serveDBSCRefresh)
+}
+
+func (a *Authenticator) serveDBSCRefresh(w http.ResponseWriter, r *http.Request) {
+	setDBSCHeaders(w)
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	claims, sess, err := a.authenticateDBSC(r)
+	if err != nil {
+		if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if len(sess.Device.PublicKey) == 0 || sess.Device.Identifier == "" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	gotID, err := proofJWT(r.Header.Get(headerSecSecureSessionID))
+	if err != nil || gotID != sess.Device.Identifier {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	rawProof := r.Header.Get(headerSecureSessionResponse)
+	_, jti, err := parseDBSCProof(rawProof, dbscProofRefresh, sess.Device.PublicKey)
+	if err != nil {
+		a.writeRefreshChallenge(w, r, claims.SessionID, sess.Device.Identifier)
+		return
+	}
+	if err := a.Store.ConsumeChallenge(r.Context(), claims.SessionID, jti); err != nil {
+		if errors.Is(err, errChallengeInvalid) {
+			a.writeRefreshChallenge(w, r, claims.SessionID, sess.Device.Identifier)
+			return
+		}
+		if errors.Is(err, ErrNoSession) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err := a.writeBoundCookie(w, claims); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if err := a.writeNewChallenge(r.Context(), w, claims.SessionID, sess.Device.Identifier); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (a *Authenticator) writeRefreshChallenge(w http.ResponseWriter, r *http.Request, sessionID, identifier string) {
+	if err := a.writeNewChallenge(r.Context(), w, sessionID, identifier); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusForbidden)
+}
+
 func (a *Authenticator) authenticateDBSC(r *http.Request) (*Claims, *Session, error) {
 	claims, sess, _, err := a.lookupSession(r)
 	if err != nil {
