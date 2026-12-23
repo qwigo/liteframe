@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,6 +58,79 @@ func TestMemoryStoreFailNext(t *testing.T) {
 	}
 	if got == nil {
 		t.Fatal("Check after consumed FailNext record = nil")
+	}
+}
+
+func TestMemoryStoreCreateRejectsEmptyIDs(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+	_, _, err := store.Create(ctx, CreateSession{AccountID: "", UserID: "user_1"})
+	if err == nil || errors.Is(err, ErrNoSession) {
+		t.Fatalf("Create empty account error = %v, want a distinct error", err)
+	}
+	if strings.Contains(err.Error(), "user_1") {
+		t.Fatalf("error leaked an identifier: %v", err)
+	}
+}
+
+func TestMemoryStoreNegativeTimeoutsUseDefaults(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, -time.Second, -time.Hour, nil)
+	id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	if _, err := store.Check(ctx, id, "acct_1", "user_1"); err != nil {
+		t.Fatalf("negative timeouts must not expire immediately: %v", err)
+	}
+}
+
+type statusFunc func(ctx context.Context, accountID, userID string) (bool, error)
+
+func (f statusFunc) Disabled(ctx context.Context, accountID, userID string) (bool, error) {
+	return f(ctx, accountID, userID)
+}
+
+func TestMemoryStoreDisabledDoesNotHoldLock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	var store *MemoryStore
+	store = NewMemoryStore(clock, 0, 0, statusFunc(func(ctx context.Context, accountID, userID string) (bool, error) {
+		_, err := store.ListForUser(ctx, accountID, userID)
+		return false, err
+	}))
+	id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Check(ctx, id, "acct_1", "user_1"); err != nil {
+		t.Fatalf("re-entrant Disabled deadlocked or failed: %v", err)
+	}
+}
+
+func TestMemoryStoreFailNextOmitsSessionID(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+	id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.FailNext(errors.New("disk full"))
+	_, err = store.Check(ctx, id, "acct_1", "user_1")
+	if err == nil {
+		t.Fatal("Check after FailNext error = nil")
+	}
+	if strings.Contains(err.Error(), id) {
+		t.Fatalf("error leaked session ID: %v", err)
 	}
 }
 

@@ -24,16 +24,16 @@ type MemoryStore struct {
 	sessions map[[32]byte]*Session
 }
 
-// NewMemoryStore returns a MemoryStore. A nil clock uses RealClock. Zero idle
-// or absolute durations use the Config defaults (1h and 12h).
+// NewMemoryStore returns a MemoryStore. A nil clock uses RealClock.
+// Non-positive idle or absolute durations use the Config defaults (1h and 12h).
 func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalStatus) *MemoryStore {
 	if clock == nil {
 		clock = RealClock{}
 	}
-	if idle == 0 {
+	if idle <= 0 {
 		idle = defaultIdleTimeout
 	}
-	if absolute == 0 {
+	if absolute <= 0 {
 		absolute = defaultAbsoluteLifetime
 	}
 	return &MemoryStore{
@@ -65,12 +65,12 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
+	if in.AccountID == "" || in.UserID == "" {
+		return "", nil, errAccountUserRequired
+	}
 	now := s.clock.Now()
 	plain := rand.Text()
 	publicID := rand.Text()
-	for publicID == plain {
-		publicID = rand.Text()
-	}
 	rec := &Session{
 		IDHash:         hashSessionID(plain),
 		PublicID:       publicID,
@@ -89,6 +89,9 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 	if err := s.consumeFailLocked(); err != nil {
 		return "", nil, err
 	}
+	for rec.PublicID == plain || s.publicIDLocked(rec.PublicID) {
+		rec.PublicID = rand.Text()
+	}
 	s.sessions[rec.IDHash] = rec
 	return plain, cloneSession(rec), nil
 }
@@ -102,26 +105,21 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 		return nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.consumeFailLocked(); err != nil {
+		s.mu.Unlock()
 		return nil, err
 	}
-	rec, ok := s.sessions[hashSessionID(plainSessionID)]
-	if !ok {
-		return nil, ErrNoSession
+	rec, err := s.lookupLiveLocked(plainSessionID, accountID, userID)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, err
 	}
-	if rec.AccountID != accountID || rec.UserID != userID {
-		return nil, ErrNoSession
-	}
-	now := s.clock.Now()
-	if now.Sub(rec.LastSeenAt) > s.idle {
-		return nil, ErrNoSession
-	}
-	if now.Sub(rec.CreatedAt) > s.absolute {
-		return nil, ErrNoSession
-	}
-	if s.status != nil {
-		disabled, err := s.status.Disabled(ctx, accountID, userID)
+	status := s.status
+	hash := rec.IDHash
+	s.mu.Unlock()
+
+	if status != nil {
+		disabled, err := status.Disabled(ctx, accountID, userID)
 		if err != nil {
 			return nil, err
 		}
@@ -129,6 +127,17 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 			return nil, ErrNoSession
 		}
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, err = s.lookupLiveLocked(plainSessionID, accountID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if rec.IDHash != hash {
+		return nil, ErrNoSession
+	}
+	now := s.clock.Now()
 	if now.Sub(rec.LastSeenAt) >= time.Minute {
 		rec.LastSeenAt = now
 	}
@@ -183,9 +192,13 @@ func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string)
 	if err := s.consumeFailLocked(); err != nil {
 		return nil, err
 	}
+	now := s.clock.Now()
 	var out []SessionInfo
 	for _, rec := range s.sessions {
 		if rec.AccountID != accountID || rec.UserID != userID {
+			continue
+		}
+		if sessionTimedOut(rec, now, s.idle, s.absolute) {
 			continue
 		}
 		out = append(out, SessionInfo{
@@ -197,6 +210,35 @@ func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string)
 		})
 	}
 	return out, nil
+}
+
+func (s *MemoryStore) lookupLiveLocked(plainSessionID, accountID, userID string) (*Session, error) {
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return nil, ErrNoSession
+	}
+	if rec.AccountID != accountID || rec.UserID != userID {
+		return nil, ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return nil, ErrNoSession
+	}
+	return rec, nil
+}
+
+func (s *MemoryStore) publicIDLocked(publicID string) bool {
+	for _, rec := range s.sessions {
+		if rec.PublicID == publicID {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionTimedOut(rec *Session, now time.Time, idle, absolute time.Duration) bool {
+	return now.Sub(rec.LastSeenAt) > idle || now.Sub(rec.CreatedAt) > absolute
 }
 
 func (s *MemoryStore) debugHasPlain(id string) bool {

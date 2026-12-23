@@ -12,6 +12,8 @@ var ErrInvalidToken = errors.New("auth: invalid token")
 // (middleware maps those to HTTP 503).
 var ErrNoSession = errors.New("auth: no session")
 
+var errAccountUserRequired = errors.New("auth: account id and user id are required")
+
 type invalidTokenError struct {
 	cause error
 }

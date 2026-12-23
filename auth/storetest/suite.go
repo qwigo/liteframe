@@ -38,6 +38,9 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("last_seen", func(t *testing.T) { testLastSeen(t, newStore) })
 	t.Run("revoke", func(t *testing.T) { testRevoke(t, newStore) })
 	t.Run("list", func(t *testing.T) { testList(t, newStore) })
+	t.Run("list_omits_expired", func(t *testing.T) { testListOmitsExpired(t, newStore) })
+	t.Run("create_rejects_empty_ids", func(t *testing.T) { testCreateRejectsEmptyIDs(t, newStore) })
+	t.Run("errors_omit_session_id", func(t *testing.T) { testErrorsOmitSessionID(t, newStore) })
 }
 
 func testCreateCheck(t *testing.T, newStore Factory) {
@@ -316,5 +319,76 @@ func testList(t *testing.T, newStore Factory) {
 		if !found {
 			t.Fatalf("missing public ID %q in listing", pub)
 		}
+	}
+}
+
+func testListOmitsExpired(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	store := newStore(t, clock, time.Hour, 12*time.Hour, nil)
+	if _, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour + time.Second)
+	infos, err := store.ListForUser(ctx, "acct_1", "user_1")
+	if err != nil {
+		t.Fatalf("ListForUser() error = %v", err)
+	}
+	if len(infos) != 0 {
+		t.Fatalf("ListForUser after idle timeout len = %d, want 0", len(infos))
+	}
+}
+
+func testCreateRejectsEmptyIDs(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := newStore(t, clock, 0, 0, nil)
+	cases := []auth.CreateSession{
+		{AccountID: "", UserID: "user_1"},
+		{AccountID: "acct_1", UserID: ""},
+		{AccountID: "", UserID: ""},
+	}
+	for _, in := range cases {
+		id, rec, err := store.Create(ctx, in)
+		if err == nil {
+			t.Fatalf("Create(%q, %q) error = nil, want error", in.AccountID, in.UserID)
+		}
+		if errors.Is(err, auth.ErrNoSession) {
+			t.Fatal("empty Create must not return ErrNoSession")
+		}
+		if id != "" || rec != nil {
+			t.Fatalf("Create empty IDs returned id=%q rec=%v", id, rec)
+		}
+	}
+}
+
+func testErrorsOmitSessionID(t *testing.T, newStore Factory) {
+	t.Helper()
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := newStore(t, clock, 0, 0, nil)
+	id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Check(ctx, id, "acct_other", "user_1")
+	if !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check mismatch error = %v, want ErrNoSession", err)
+	}
+	if strings.Contains(err.Error(), id) {
+		t.Fatalf("error leaked session ID: %v", err)
+	}
+	_, err = store.Check(ctx, id+"x", "acct_1", "user_1")
+	if !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check unknown error = %v, want ErrNoSession", err)
+	}
+	if strings.Contains(err.Error(), id) || strings.Contains(err.Error(), id+"x") {
+		t.Fatalf("error leaked session ID: %v", err)
 	}
 }
