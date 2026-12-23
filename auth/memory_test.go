@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -251,5 +253,56 @@ func TestMemoryStoreRevokeAndRevokeAllForUser(t *testing.T) {
 	}
 	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
 		t.Fatalf("Check(B1 after A's sign-out-everywhere) error = %v, want nil", err)
+	}
+}
+
+func TestMemoryStoreListForUserOmitsSessionIDs(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+
+	id1, rec1, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, rec2, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_b"}); err != nil {
+		t.Fatal(err)
+	}
+
+	infos, err := store.ListForUser(ctx, "acct_1", "user_a")
+	if err != nil {
+		t.Fatalf("ListForUser() error = %v", err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("ListForUser() len = %d, want 2", len(infos))
+	}
+	if infos[0].PublicID == infos[1].PublicID {
+		t.Fatal("listed public IDs must be unique per session")
+	}
+	seen := map[string]bool{rec1.PublicID: false, rec2.PublicID: false}
+	for _, info := range infos {
+		if _, ok := seen[info.PublicID]; !ok {
+			t.Fatalf("unexpected public ID %q", info.PublicID)
+		}
+		seen[info.PublicID] = true
+		if info.DeviceBound {
+			t.Fatal("DeviceBound = true, want false before registration")
+		}
+		dump := fmt.Sprintf("%#v", info)
+		for _, secret := range []string{id1, id2} {
+			if secret != "" && strings.Contains(dump, secret) {
+				t.Fatalf("SessionInfo %#v contains session ID", info)
+			}
+		}
+	}
+	for pub, found := range seen {
+		if !found {
+			t.Fatalf("missing public ID %q in listing", pub)
+		}
 	}
 }

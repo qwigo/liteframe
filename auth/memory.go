@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"errors"
 	"sync"
 	"time"
 )
@@ -144,8 +143,29 @@ func (s *MemoryStore) RevokeAllForUser(ctx context.Context, accountID, userID st
 	return nil
 }
 
+// ListForUser returns listing DTOs for the user's sessions. It never includes
+// session IDs or ID hashes. Current is left false; the caller marks the
+// request's own session using PublicID.
 func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error) {
-	return nil, errors.New("auth: not implemented")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []SessionInfo
+	for _, rec := range s.sessions {
+		if rec.AccountID != accountID || rec.UserID != userID {
+			continue
+		}
+		out = append(out, SessionInfo{
+			PublicID:    rec.PublicID,
+			CreatedAt:   rec.CreatedAt,
+			LastSeenAt:  rec.LastSeenAt,
+			UserAgent:   rec.UserAgent,
+			DeviceBound: len(rec.Device.PublicKey) > 0,
+		})
+	}
+	return out, nil
 }
 
 func (s *MemoryStore) debugHasPlain(id string) bool {
