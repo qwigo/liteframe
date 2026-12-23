@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -418,6 +419,39 @@ func TestOAuthSessionHasNoProviderTokenFields(t *testing.T) {
 				t.Errorf("Session has provider-token-like field %s", st.Field(i).Name)
 			}
 		}
+	}
+}
+
+func TestNewOAuthRejectsMicrosoftCommonTenants(t *testing.T) {
+	a, _ := testAuth(t, nil)
+	for _, tenant := range []string{"common", "organizations", "consumers", "COMMON"} {
+		_, err := NewOAuth(context.Background(), a, OAuthConfig{
+			PublicBase: "https://example.test",
+			Providers: map[string]ProviderConfig{
+				"microsoft": {
+					ClientID:     "client",
+					ClientSecret: "secret",
+					TenantID:     tenant,
+				},
+			},
+		})
+		if !errors.Is(err, errMicrosoftTenant) {
+			t.Fatalf("tenant %q error = %v, want errMicrosoftTenant", tenant, err)
+		}
+	}
+}
+
+func TestMicrosoftIssuerUsesTenantGUID(t *testing.T) {
+	const guid = "11111111-1111-1111-1111-111111111111"
+	iss, err := MicrosoftIssuer(guid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(iss, guid) {
+		t.Fatalf("issuer %q does not contain tenant id", iss)
+	}
+	if iss != "https://login.microsoftonline.com/"+guid+"/v2.0" {
+		t.Fatalf("issuer = %q", iss)
 	}
 }
 
