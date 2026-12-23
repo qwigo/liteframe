@@ -114,12 +114,34 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 	return cloneSession(rec), nil
 }
 
+// Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
+// can still clear cookies.
 func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
-	return errors.New("auth: not implemented")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, hashSessionID(plainSessionID))
+	return nil
 }
 
+// RevokeAllForUser deletes every session for the account/user pair (sign-out
+// everywhere, password/email change, disablement). It does not create a
+// replacement session; the caller must Create if the current device should
+// stay signed in.
 func (s *MemoryStore) RevokeAllForUser(ctx context.Context, accountID, userID string) error {
-	return errors.New("auth: not implemented")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h, rec := range s.sessions {
+		if rec.AccountID == accountID && rec.UserID == userID {
+			delete(s.sessions, h)
+		}
+	}
+	return nil
 }
 
 func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error) {

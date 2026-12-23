@@ -206,3 +206,50 @@ func TestMemoryStoreLastSeenUpdatesAtMostOnceAMinute(t *testing.T) {
 		t.Fatalf("last-seen after 61s = %v, want %v", got.LastSeenAt, now)
 	}
 }
+
+func TestMemoryStoreRevokeAndRevokeAllForUser(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+
+	a1, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Revoke(ctx, a1); err != nil {
+		t.Fatalf("Revoke(A1) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a1, "acct_1", "user_a"); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Check(revoked A1) error = %v, want ErrNoSession", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("Check(A2) error = %v, want nil", err)
+	}
+	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
+		t.Fatalf("Check(B1) error = %v, want nil", err)
+	}
+
+	if err := store.Revoke(ctx, a1); err != nil {
+		t.Fatalf("Revoke(unknown/already-revoked) error = %v, want nil (idempotent)", err)
+	}
+
+	if err := store.RevokeAllForUser(ctx, "acct_1", "user_a"); err != nil {
+		t.Fatalf("RevokeAllForUser(A) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Check(A2 after sign-out-everywhere) error = %v, want ErrNoSession", err)
+	}
+	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
+		t.Fatalf("Check(B1 after A's sign-out-everywhere) error = %v, want nil", err)
+	}
+}
