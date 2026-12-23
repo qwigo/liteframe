@@ -26,12 +26,21 @@ const (
 // add a new key, make it active, keep the old key until the absolute lifetime
 // has passed, then omit it. After a leak, omit the old key immediately.
 type Config struct {
-	Issuer           string
-	Keys             map[string]string
-	ActiveKID        string
+	// Issuer is the JWT iss value. Required; whitespace-only is rejected.
+	Issuer string
+	// Keys maps key IDs to standard-base64 secret material. At least one entry
+	// is required. There is no built-in development key.
+	Keys map[string]string
+	// ActiveKID is the key used to sign new tokens. It must exist in Keys.
+	ActiveKID string
+	// AbsoluteLifetime is the token exp-iat duration. Zero means 12 hours.
+	// Must be positive and at most 24 hours after defaulting.
 	AbsoluteLifetime time.Duration
-	IdleTimeout      time.Duration
-	Clock            Clock
+	// IdleTimeout is stored for session checks in later issues. Zero means 1
+	// hour. Must be positive and not longer than AbsoluteLifetime.
+	IdleTimeout time.Duration
+	// Clock is used for iat/exp and validation. Nil means RealClock.
+	Clock Clock
 }
 
 // TokenService signs and validates session JWTs. Construct it once at startup
@@ -69,7 +78,8 @@ func NewTokenService(cfg Config) (*TokenService, error) {
 		cfg.Clock = RealClock{}
 	}
 
-	if strings.TrimSpace(cfg.Issuer) == "" {
+	cfg.Issuer = strings.TrimSpace(cfg.Issuer)
+	if cfg.Issuer == "" {
 		return nil, errIssuerRequired
 	}
 	if len(cfg.Keys) == 0 {

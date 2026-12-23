@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -21,6 +22,7 @@ var (
 	errTokenTooLarge = errors.New("token exceeds maximum size")
 	errInvalidHeader = errors.New("invalid token header")
 	errUnknownKID    = errors.New("unknown key id")
+	errUnknownType   = errors.New("auth: unknown token type")
 	errEmptyClaim    = errors.New("required claim is empty")
 	errMissingIAT    = errors.New("missing iat")
 )
@@ -28,6 +30,12 @@ var (
 // Sign returns a compact JWT of typ with iss, iat, and exp set from config
 // and the injectable clock. Header fields are exactly alg=HS256, typ, and kid.
 func (s *TokenService) Sign(typ string, c Claims) (string, error) {
+	if typ != TokenTypeSession && typ != TokenTypeSessionBound {
+		return "", errUnknownType
+	}
+	if err := requireIDs(&c); err != nil {
+		return "", fmt.Errorf("auth: %w", err)
+	}
 	now := s.clock.Now()
 	c.Issuer = s.issuer
 	c.IssuedAt = jwt.NewNumericDate(now)
@@ -104,9 +112,16 @@ func checkHeader(h map[string]any, expectedTyp string) error {
 	return nil
 }
 
-func requireSessionIDs(c *Claims) error {
+func requireIDs(c *Claims) error {
 	if c.AccountID == "" || c.UserID == "" || c.SessionID == "" || c.RotationID == "" {
 		return errEmptyClaim
+	}
+	return nil
+}
+
+func requireSessionIDs(c *Claims) error {
+	if err := requireIDs(c); err != nil {
+		return err
 	}
 	if c.IssuedAt == nil {
 		return errMissingIAT

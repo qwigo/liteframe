@@ -17,11 +17,22 @@ type Claims struct {
 
 var _ jwt.Claims = Claims{}
 
+// GetExpirationTime returns the exp claim.
 func (c Claims) GetExpirationTime() (*jwt.NumericDate, error) { return c.ExpiresAt, nil }
-func (c Claims) GetIssuedAt() (*jwt.NumericDate, error)       { return c.IssuedAt, nil }
-func (c Claims) GetNotBefore() (*jwt.NumericDate, error)      { return nil, nil }
-func (c Claims) GetIssuer() (string, error)                   { return c.Issuer, nil }
-func (c Claims) GetSubject() (string, error)                  { return c.UserID, nil }
+
+// GetIssuedAt returns the iat claim.
+func (c Claims) GetIssuedAt() (*jwt.NumericDate, error) { return c.IssuedAt, nil }
+
+// GetNotBefore reports that session tokens do not use nbf.
+func (c Claims) GetNotBefore() (*jwt.NumericDate, error) { return nil, nil }
+
+// GetIssuer returns the iss claim.
+func (c Claims) GetIssuer() (string, error) { return c.Issuer, nil }
+
+// GetSubject returns the user ID (sub).
+func (c Claims) GetSubject() (string, error) { return c.UserID, nil }
+
+// GetAudience returns the account ID (aud) as a single-string audience.
 func (c Claims) GetAudience() (jwt.ClaimStrings, error) {
 	return jwt.ClaimStrings{c.AccountID}, nil
 }

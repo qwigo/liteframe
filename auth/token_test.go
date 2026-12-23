@@ -392,6 +392,30 @@ func TestConfigErrorOmitsKeyMaterial(t *testing.T) {
 	}
 }
 
+func TestSignRejectsEmptyIDsAndUnknownType(t *testing.T) {
+	svc := mustService(t, RealClock{})
+	c := testClaims()
+	if _, err := svc.Sign("JWT", c); err == nil {
+		t.Fatal("Sign() accepted typ JWT")
+	}
+	c.AccountID = ""
+	if _, err := svc.Sign(sessionTyp, c); err == nil {
+		t.Fatal("Sign() accepted empty AccountID")
+	}
+}
+
+func TestNewTokenServiceTrimsIssuer(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.Issuer = "  " + testIssuer + "  "
+	svc, err := NewTokenService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.issuer != testIssuer {
+		t.Fatalf("issuer = %q, want trimmed %q", svc.issuer, testIssuer)
+	}
+}
+
 func TestValidateErrorOmitsSessionID(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
 	clock := &FakeClock{}
