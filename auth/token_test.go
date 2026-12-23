@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -322,4 +323,43 @@ func TestKeyRotationKeepsOldKeyUntilRemoved(t *testing.T) {
 	unknown := signArbitrary(t, svcC.keys["k2"], standardHeader(sessionTyp, "k1"), standardClaims(t0.Unix(), nil))
 	claims, err = svcC.Validate(unknown, sessionTyp)
 	assertInvalidToken(t, claims, err)
+}
+
+func TestConcurrentSignValidate(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustService(t, clock)
+
+	const goroutines = 50
+	const perG = 50
+	errCh := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perG; j++ {
+				tok, err := svc.Sign(sessionTyp, testClaims())
+				if err != nil {
+					errCh <- err
+					return
+				}
+				got, err := svc.Validate(tok, sessionTyp)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if got == nil || got.UserID != "user_1" || got.AccountID != "acct_1" {
+					errCh <- errors.New("claims mismatch")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
 }
