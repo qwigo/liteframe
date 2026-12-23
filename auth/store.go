@@ -1,6 +1,51 @@
 package auth
 
-import "time"
+import (
+	"context"
+	"time"
+)
+
+// Store persists login sessions. Create stores a SHA-256 hash of a
+// crypto/rand.Text session ID, not the ID itself. Check returns ErrNoSession
+// when the record is missing, the account or user does not match, a timeout
+// has passed, or the principal is disabled. Any other error is an internal
+// failure (fail closed).
+//
+// Rotation compare and DBSC methods are added in later issues; backends
+// persist Rotation and Device fields now.
+type Store interface {
+	Create(ctx context.Context, in CreateSession) (plainSessionID string, rec *Session, err error)
+	Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error)
+	Revoke(ctx context.Context, plainSessionID string) error
+	RevokeAllForUser(ctx context.Context, accountID, userID string) error
+	ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error)
+}
+
+// CreateSession is the input to Store.Create. The store generates the
+// plaintext session ID, public listing ID, and initial rotation ID.
+type CreateSession struct {
+	AccountID string
+	UserID    string
+}
+
+// SessionInfo is a listing DTO for the active-sessions page. It never includes
+// the session ID or ID hash. Current is filled by the caller when they know
+// which listing row matches the request's session.
+type SessionInfo struct {
+	PublicID    string    `json:"public_id"`
+	CreatedAt   time.Time `json:"created_at"`
+	LastSeenAt  time.Time `json:"last_seen_at"`
+	UserAgent   string    `json:"user_agent,omitempty"`
+	DeviceBound bool      `json:"device_bound"`
+	Current     bool      `json:"current"`
+}
+
+// PrincipalStatus reports whether an account or user is disabled. MemoryStore
+// accepts an optional implementation; a Disabled error is returned as-is from
+// Check (not converted to ErrNoSession) so middleware can fail closed.
+type PrincipalStatus interface {
+	Disabled(ctx context.Context, accountID, userID string) (bool, error)
+}
 
 // Session is a persisted login session. The plaintext session ID is never
 // stored; IDHash is SHA-256 of that ID so a store leak does not expose it.

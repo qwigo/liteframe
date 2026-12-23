@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +36,39 @@ func TestSessionHasRequiredFields(t *testing.T) {
 	}
 	_ = s.Device
 	_ = s.IDHash
+}
+
+func TestStoreInterfaceAndSessionInfoOmitSecrets(t *testing.T) {
+	var _ Store
+	var _ PrincipalStatus
+	in := CreateSession{AccountID: "acct_1", UserID: "user_1"}
+	if in.AccountID == "" || in.UserID == "" {
+		t.Fatal("CreateSession must carry account and user IDs")
+	}
+
+	info := SessionInfo{
+		PublicID:    "pub_1",
+		CreatedAt:   time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC),
+		LastSeenAt:  time.Date(2026, 12, 23, 20, 1, 0, 0, time.UTC),
+		UserAgent:   "Chrome on Linux",
+		DeviceBound: false,
+		Current:     true,
+	}
+	raw, err := json.Marshal(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, forbidden := range []string{
+		"session_id", "sid", "id_hash", "idhash", "IDHash",
+	} {
+		if strings.Contains(s, forbidden) {
+			t.Fatalf("SessionInfo JSON must not include %q: %s", forbidden, s)
+		}
+	}
+	if !strings.Contains(s, "pub_1") {
+		t.Fatalf("SessionInfo JSON missing public ID: %s", s)
+	}
 }
 
 func sampleSession(now time.Time) Session {
