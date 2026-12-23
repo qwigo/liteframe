@@ -23,6 +23,23 @@ func TestExampleSourceHasNoSecrets(t *testing.T) {
 	if keyLit.MatchString(src) {
 		t.Fatal("example source contains a 32-byte base64 literal")
 	}
+	if strings.Contains(src, "GOCSPX-") {
+		t.Fatal("example source contains a Google client secret prefix")
+	}
+}
+
+func TestExampleAndReadmeHaveNoOAuthSecretValues(t *testing.T) {
+	files := []string{"main.go", filepath.Join("..", "README.md")}
+	for _, path := range files {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(data)
+		if strings.Contains(src, "GOCSPX-") {
+			t.Fatalf("%s contains GOCSPX- secret material", path)
+		}
+	}
 }
 
 func TestExampleDocumentsEnvVars(t *testing.T) {
@@ -47,6 +64,17 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"ClaimsFromContext",
 		"ListSessions",
 		"PasswordVerifier",
+		"LITEFRAME_GOOGLE_CLIENT_ID",
+		"LITEFRAME_GOOGLE_CLIENT_SECRET",
+		"LITEFRAME_MICROSOFT_CLIENT_ID",
+		"LITEFRAME_MICROSOFT_CLIENT_SECRET",
+		"LITEFRAME_MICROSOFT_TENANT_ID",
+		"LITEFRAME_PUBLIC_BASE",
+		"hx-boost",
+		"StartHandler",
+		"CallbackHandler",
+		"LinkHandler",
+		"NewMemoryIdentity",
 	} {
 		if !strings.Contains(src, name) {
 			t.Fatalf("example source missing %q", name)

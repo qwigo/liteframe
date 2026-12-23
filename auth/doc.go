@@ -6,7 +6,8 @@
 // compares the rotation ID, and stores claims on the request context.
 // LoginHandler, LogoutHandler, and ReauthHandler create and revoke
 // sessions; they do not render HTML. Hosts wrap sensitive routes with
-// RequireRecentAuth.
+// RequireRecentAuth. OAuth start and callback handlers sign in with
+// Google or Microsoft using (iss, sub) only.
 //
 // MemoryStore is for tests and single-process development only. It is not
 // atomic across processes; Postgres and Redis backends implement Store for
