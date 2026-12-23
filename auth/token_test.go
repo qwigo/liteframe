@@ -363,3 +363,52 @@ func TestConcurrentSignValidate(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestValidateErrorOmitsToken(t *testing.T) {
+	svc := mustService(t, RealClock{})
+	longToken := "token-marker-" + strings.Repeat("x", 200)
+	_, err := svc.Validate(longToken, sessionTyp)
+	if err == nil {
+		t.Fatal("Validate() error = nil, want error")
+	}
+	if strings.Contains(err.Error(), longToken) {
+		t.Fatalf("error leaked token: %v", err)
+	}
+}
+
+func TestConfigErrorOmitsKeyMaterial(t *testing.T) {
+	marker := "KEYMATERIALMARKER0123456789abc" // 31 bytes, too short
+	encoded := base64.StdEncoding.EncodeToString([]byte(marker))
+	_, err := NewTokenService(Config{
+		Issuer:    testIssuer,
+		Keys:      map[string]string{"k1": encoded},
+		ActiveKID: "k1",
+	})
+	if err == nil {
+		t.Fatal("NewTokenService() error = nil, want invalid key")
+	}
+	if strings.Contains(err.Error(), encoded) || strings.Contains(err.Error(), marker) {
+		t.Fatalf("construction error leaked key material: %v", err)
+	}
+}
+
+func TestValidateErrorOmitsSessionID(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustService(t, clock)
+	key := svc.keys[svc.activeKID]
+	sid := "sess_do_not_log_this_id"
+	token := signArbitrary(t, key, standardHeader(sessionTyp, svc.activeKID), standardClaims(t0.Unix(), map[string]any{
+		"sid": sid,
+		"exp": t0.Unix() - 60,
+		"iat": t0.Unix() - 3600,
+	}))
+	_, err := svc.Validate(token, sessionTyp)
+	if err == nil {
+		t.Fatal("Validate() error = nil, want expired")
+	}
+	if strings.Contains(err.Error(), sid) || strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked session id or token: %v", err)
+	}
+}
