@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -470,7 +471,75 @@ func (o *OAuth) failCallback(w http.ResponseWriter, r *http.Request, message, re
 }
 
 func (o *OAuth) completeProviderReauth(w http.ResponseWriter, r *http.Request, flow Flow, idt *oidc.IDToken) {
-	o.failCallback(w, r, OAuthFailedMessage, "provider reauth is not complete")
+	claims, sess, _, err := o.auth.lookupSession(r)
+	if err != nil || claims == nil || sess == nil {
+		o.failCallback(w, r, OAuthFailedMessage, "reauth requires a session")
+		return
+	}
+
+	authTime, ok, err := idTokenAuthTime(idt)
+	if err != nil {
+		o.failCallback(w, r, OAuthFailedMessage, "id token claims")
+		return
+	}
+	if !ok {
+		o.failCallback(w, r, MissingAuthTimeMessage, "missing auth_time")
+		return
+	}
+	now := o.clock.Now()
+	if now.Sub(authTime) > DefaultRecentAuthMaxAge || authTime.After(now.Add(tokenLeeway)) {
+		o.failCallback(w, r, OAuthFailedMessage, "auth_time is not recent")
+		return
+	}
+
+	if o.identity == nil {
+		o.failCallback(w, r, OAuthFailedMessage, "identity lookup is not configured")
+		return
+	}
+	accountID, userID, err := o.identity.Find(r.Context(), idt.Issuer, idt.Subject)
+	if err != nil {
+		o.failCallback(w, r, OAuthFailedMessage, "reauth identity")
+		return
+	}
+	if accountID != claims.AccountID || userID != claims.UserID ||
+		accountID != sess.AccountID || userID != sess.UserID {
+		o.failCallback(w, r, OAuthFailedMessage, "reauth principal mismatch")
+		return
+	}
+	if err := o.auth.CompleteLogin(w, r, accountID, userID, flow.Next, http.SameSiteLaxMode); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+}
+
+func idTokenAuthTime(idt *oidc.IDToken) (time.Time, bool, error) {
+	var raw map[string]any
+	if err := idt.Claims(&raw); err != nil {
+		return time.Time{}, false, err
+	}
+	v, ok := raw["auth_time"]
+	if !ok || v == nil {
+		return time.Time{}, false, nil
+	}
+	var unix int64
+	switch t := v.(type) {
+	case float64:
+		unix = int64(t)
+	case int64:
+		unix = t
+	case json.Number:
+		n, err := t.Int64()
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		unix = n
+	default:
+		return time.Time{}, false, nil
+	}
+	if unix <= 0 {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(unix, 0), true, nil
 }
 
 func (s *pendingLinkStore) put(accountID, userID, sessionID, iss, sub string) {

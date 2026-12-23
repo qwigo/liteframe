@@ -543,6 +543,120 @@ func TestNewOAuthRejectsMicrosoftCommonTenants(t *testing.T) {
 	}
 }
 
+func (e *oauthEnv) finishReauth(sess *http.Cookie) *httptest.ResponseRecorder {
+	e.t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/oauth/google/start?reauth=1&next=/secret", nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+	startRec := httptest.NewRecorder()
+	e.mux.ServeHTTP(startRec, req)
+	if startRec.Code != http.StatusFound {
+		e.t.Fatalf("reauth start status = %d", startRec.Code)
+	}
+	loc, err := url.Parse(startRec.Header().Get("Location"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if loc.Query().Get("max_age") != "0" {
+		e.t.Fatalf("max_age = %q, want 0", loc.Query().Get("max_age"))
+	}
+	tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+	code, state := e.captureCode(startRec.Header().Get("Location"))
+	return e.callback("google", code, state, "", tx, sess)
+}
+
+func TestOAuthReauthFreshAuthTimeUpdatesLastFullSignIn(t *testing.T) {
+	e := newOAuthEnv(t)
+	e.linkFakeUser()
+	plain, token := issueSession(t, e.a, e.store, "acct_1", "user_1")
+	old, err := e.store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := old.LastFullSignIn
+	e.clock.Advance(5 * time.Minute)
+	e.fake.setAuthTime(e.clock.Now().Unix())
+	rec := e.finishReauth(&http.Cookie{Name: SessionCookieName, Value: token})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec.Header().Get("Location") != "/secret" {
+		t.Fatalf("Location = %q", rec.Header().Get("Location"))
+	}
+	sess := cookieNamed(t, rec, SessionCookieName)
+	claims, err := e.a.Tokens.Validate(sess.Value, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.store.Check(context.Background(), claims.SessionID, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastFullSignIn.Equal(e.clock.Now()) {
+		t.Fatalf("LastFullSignIn = %v, want %v", got.LastFullSignIn, e.clock.Now())
+	}
+	if got.LastFullSignIn.Equal(original) {
+		t.Fatal("LastFullSignIn was not updated")
+	}
+}
+
+func TestOAuthReauthAttackerAccountDoesNotCount(t *testing.T) {
+	e := newOAuthEnv(t)
+	if err := e.ids.Link(context.Background(), "acct_1", "user_1", e.fake.Issuer(), "victim-sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ids.Link(context.Background(), "acct_2", "user_2", e.fake.Issuer(), "attacker-sub"); err != nil {
+		t.Fatal(err)
+	}
+	plain, token := issueSession(t, e.a, e.store, "acct_1", "user_1")
+	before, err := e.store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fake.setSubject("attacker-sub")
+	e.fake.setAuthTime(e.clock.Now().Unix())
+	rec := e.finishReauth(&http.Cookie{Name: SessionCookieName, Value: token})
+	assertOAuthFailure(t, e, rec)
+	after, err := e.store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.LastFullSignIn.Equal(before.LastFullSignIn) {
+		t.Fatal("attacker reauth updated LastFullSignIn")
+	}
+}
+
+func TestOAuthReauthMissingAuthTime(t *testing.T) {
+	e := newOAuthEnv(t)
+	e.linkFakeUser()
+	plain, token := issueSession(t, e.a, e.store, "acct_1", "user_1")
+	before, err := e.store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fake.clearAuthTime()
+	rec := e.finishReauth(&http.Cookie{Name: SessionCookieName, Value: token})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc.Path != "/login" {
+		t.Fatalf("path = %q", loc.Path)
+	}
+	if loc.Query().Get("error") != MissingAuthTimeMessage {
+		t.Fatalf("error = %q, want MissingAuthTimeMessage", loc.Query().Get("error"))
+	}
+	after, err := e.store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.LastFullSignIn.Equal(before.LastFullSignIn) {
+		t.Fatal("missing auth_time updated LastFullSignIn")
+	}
+}
+
 func TestMicrosoftIssuerUsesTenantGUID(t *testing.T) {
 	const guid = "11111111-1111-1111-1111-111111111111"
 	iss, err := MicrosoftIssuer(guid)

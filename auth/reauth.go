@@ -15,8 +15,10 @@ const (
 // RequireRecentAuth wraps next so that the session's last full sign-in is
 // no older than maxAge. A non-positive maxAge uses DefaultRecentAuthMaxAge.
 // Place it inside RequireLogin. Rotation and last-seen updates do not
-// refresh last full sign-in. Failures use the same status table as
-// RequireLogin but redirect to /reauth (cookie is not cleared).
+// refresh last full sign-in. Provider reauth (OAuth start with reauth=1
+// plus ID token auth_time) is implemented by OAuth.CallbackHandler.
+// Failures use the same status table as RequireLogin but redirect to
+// /reauth (cookie is not cleared).
 func (a *Authenticator) RequireRecentAuth(maxAge time.Duration, next http.Handler) http.Handler {
 	if maxAge <= 0 {
 		maxAge = DefaultRecentAuthMaxAge
