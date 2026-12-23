@@ -161,8 +161,11 @@ func registerOAuth(mux *http.ServeMux, authn *auth.Authenticator) error {
 		publicBase = os.Getenv("LITEFRAME_ISSUER")
 	}
 	oauth, err := auth.NewOAuth(context.Background(), authn, auth.OAuthConfig{
-		PublicBase:  publicBase,
-		Providers:   providers,
+		PublicBase: publicBase,
+		Providers:  providers,
+		// MemoryIdentity, MemoryInvitationStore, and MemoryFlowStore are
+		// in-process only. Production hosts persist (iss, sub) with a
+		// unique constraint and share unfinished flows across processes.
 		Identity:    auth.NewMemoryIdentity(),
 		Invitations: auth.NewMemoryInvitationStore(nil),
 	})
