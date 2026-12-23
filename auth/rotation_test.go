@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -202,5 +203,29 @@ func TestCompareRotationPreviousWindow(t *testing.T) {
 	}
 	if expired.Status != RotationReuse {
 		t.Fatalf("previous at +61s Status = %v, want RotationReuse", expired.Status)
+	}
+}
+
+func TestCompareRotationUnknownRIDRevokes(t *testing.T) {
+	_, store, plain, rec, _ := rotationFixture(t)
+
+	out, err := store.CompareRotation(context.Background(), plain, "stolen-old")
+	if err != nil {
+		t.Fatalf("CompareRotation(stolen-old) error = %v", err)
+	}
+	if out.Status != RotationReuse {
+		t.Fatalf("Status = %v, want RotationReuse", out.Status)
+	}
+	if out.IssuePendingToken {
+		t.Fatal("reuse must not issue a pending token")
+	}
+	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Check after reuse error = %v, want ErrNoSession", err)
+	}
+
+	// The original current rid must also fail: the session is gone.
+	_, err = store.CompareRotation(context.Background(), plain, rec.Rotation.CurrentID)
+	if !errors.Is(err, ErrNoSession) {
+		t.Fatalf("CompareRotation after revoke error = %v, want ErrNoSession", err)
 	}
 }

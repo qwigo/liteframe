@@ -16,6 +16,9 @@ import (
 type Store interface {
 	Create(ctx context.Context, in CreateSession) (plainSessionID string, rec *Session, err error)
 	Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error)
+	// CompareRotation is one atomic step: accept current/pending/previous,
+	// issue a pending rid when the current rid is at least RotationInterval
+	// old, or revoke the session on reuse of any other rid.
 	CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error)
 	Revoke(ctx context.Context, plainSessionID string) error
 	RevokeAllForUser(ctx context.Context, accountID, userID string) error
