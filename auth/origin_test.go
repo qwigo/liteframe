@@ -132,6 +132,46 @@ func TestProtectTrustedOrigin(t *testing.T) {
 	}
 }
 
+func TestProtectHSTSHeader(t *testing.T) {
+	p := &originProbe{}
+	on := Protect(p.handler(), OriginConfig{EnableHSTS: true})
+	req := originRequest(http.MethodGet, "https://example.test/")
+	rec := httptest.NewRecorder()
+	on.ServeHTTP(rec, req)
+	got := rec.Result().Header.Get("Strict-Transport-Security")
+	if got != hstsHeader {
+		t.Fatalf("HSTS = %q, want %q", got, hstsHeader)
+	}
+
+	off := Protect(p.handler(), OriginConfig{})
+	req = originRequest(http.MethodGet, "https://example.test/")
+	rec = httptest.NewRecorder()
+	off.ServeHTTP(rec, req)
+	if rec.Result().Header.Get("Strict-Transport-Security") != "" {
+		t.Fatalf("default HSTS = %q, want empty", rec.Result().Header.Get("Strict-Transport-Security"))
+	}
+
+	offFalse := Protect(p.handler(), OriginConfig{EnableHSTS: false})
+	req = originRequest(http.MethodGet, "https://example.test/")
+	rec = httptest.NewRecorder()
+	offFalse.ServeHTTP(rec, req)
+	if rec.Result().Header.Get("Strict-Transport-Security") != "" {
+		t.Fatalf("EnableHSTS false HSTS = %q, want empty", rec.Result().Header.Get("Strict-Transport-Security"))
+	}
+
+	forbidden := Protect(p.handler(), OriginConfig{EnableHSTS: true})
+	req = originRequest(http.MethodPost, "https://example.test/login")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	forbidden.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST status = %d, want 403", rec.Code)
+	}
+	if rec.Result().Header.Get("Strict-Transport-Security") != hstsHeader {
+		t.Fatalf("HSTS on 403 = %q, want %q", rec.Result().Header.Get("Strict-Transport-Security"), hstsHeader)
+	}
+}
+
 func TestProtectSourceHasNoInsecureBypass(t *testing.T) {
 	src, err := os.ReadFile("origin.go")
 	if err != nil {
