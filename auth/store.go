@@ -11,11 +11,12 @@ import (
 // has passed, or the principal is disabled. Any other error is an internal
 // failure (fail closed).
 //
-// Rotation compare and DBSC methods are added in later issues; backends
-// persist Rotation and Device fields now.
+// Device-binding methods are added in a later issue; backends persist
+// Rotation and Device fields now.
 type Store interface {
 	Create(ctx context.Context, in CreateSession) (plainSessionID string, rec *Session, err error)
 	Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error)
+	CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error)
 	Revoke(ctx context.Context, plainSessionID string) error
 	RevokeAllForUser(ctx context.Context, accountID, userID string) error
 	ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error)
@@ -71,7 +72,7 @@ type Session struct {
 }
 
 // RotationState is the theft-detection rotation IDs from spec §10.
-// CompareRotation is added in a later issue; backends persist these fields now.
+// CompareRotation updates these fields in one atomic step.
 type RotationState struct {
 	CurrentID     string
 	CurrentAt     time.Time

@@ -45,9 +45,10 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 	}
 }
 
-// FailNext makes the next Create, Check, Revoke, RevokeAllForUser, or
-// ListForUser call return err. Used by middleware tests to prove fail-closed
-// 503 handling. A nil err clears a pending failure.
+// FailNext makes the next Create, Check, CompareRotation, Revoke,
+// RevokeAllForUser, or ListForUser call return err. Used by middleware
+// tests to prove fail-closed 503 handling. A nil err clears a pending
+// failure.
 func (s *MemoryStore) FailNext(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -142,6 +143,53 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 		rec.LastSeenAt = now
 	}
 	return cloneSession(rec), nil
+}
+
+// CompareRotation is one atomic step under the in-process mutex. It cannot
+// provide atomicity across processes; Postgres (#12) and Redis (#13) must
+// use SQL/Lua so two app processes cannot both promote the same pending rid.
+func (s *MemoryStore) CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return RotationOutcome{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return RotationOutcome{}, err
+	}
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return RotationOutcome{}, ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return RotationOutcome{}, ErrNoSession
+	}
+	return s.compareRotationLocked(rec, rid, now)
+}
+
+func (s *MemoryStore) compareRotationLocked(rec *Session, rid string, now time.Time) (RotationOutcome, error) {
+	if rid == rec.Rotation.CurrentID {
+		out := RotationOutcome{Status: RotationAccepted}
+		if rec.Rotation.PendingID != "" {
+			out.IssuePendingToken = true
+			out.PendingRID = rec.Rotation.PendingID
+			return out, nil
+		}
+		if now.Sub(rec.Rotation.CurrentAt) >= RotationInterval {
+			pending := rand.Text()
+			rec.Rotation.PendingID = pending
+			out.IssuePendingToken = true
+			out.PendingRID = pending
+		}
+		return out, nil
+	}
+	// Pending promote, previous window, and reuse are implemented in
+	// later commits of this issue. Unknown rids fail closed as reuse
+	// once those paths land; until then, reject as ErrNoSession so
+	// callers do not treat a stolen rid as authenticated.
+	return RotationOutcome{}, ErrNoSession
 }
 
 // Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
