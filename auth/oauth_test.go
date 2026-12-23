@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
 	a, store := testAuth(t, clock)
 	fake := newFakeOIDC(t, "test-client-id")
+	fake.clock = clock
 	ids := NewMemoryIdentity()
 	flows := NewMemoryFlowStore(clock)
 	o, err := NewOAuth(context.Background(), a, OAuthConfig{
@@ -50,6 +52,7 @@ func newOAuthEnv(t *testing.T) *oauthEnv {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /oauth/{provider}/start", o.StartHandler())
+	mux.Handle("GET /oauth/{provider}/callback", o.CallbackHandler())
 	return &oauthEnv{
 		t: t, a: a, store: store, ids: ids, flows: flows,
 		fake: fake, oauth: o, clock: clock, mux: mux,
@@ -142,6 +145,113 @@ func TestOAuthStartTooManyFromOneIP(t *testing.T) {
 	rec := e.start("/a")
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+}
+
+func (e *oauthEnv) captureCode(authorizeURL string) (code, state string) {
+	e.t.Helper()
+	req, err := http.NewRequest(http.MethodGet, authorizeURL, nil)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	client := *e.fake.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusFound {
+		e.t.Fatalf("authorize status = %d", res.StatusCode)
+	}
+	loc, err := url.Parse(res.Header.Get("Location"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return loc.Query().Get("code"), loc.Query().Get("state")
+}
+
+func (e *oauthEnv) callback(provider, code, state, extra string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	e.t.Helper()
+	raw := "https://example.test/oauth/" + provider + "/callback?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(state)
+	if extra != "" {
+		raw += "&" + extra
+	}
+	req := httptest.NewRequest(http.MethodGet, raw, nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+	for _, c := range cookies {
+		if c != nil {
+			req.AddCookie(c)
+		}
+	}
+	rec := httptest.NewRecorder()
+	e.mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *oauthEnv) finishOAuth(provider, extra string, extraCookies ...*http.Cookie) *httptest.ResponseRecorder {
+	e.t.Helper()
+	if provider == "" {
+		provider = "google"
+	}
+	startReq := httptest.NewRequest(http.MethodGet, "https://example.test/oauth/"+provider+"/start?next=/dash", nil)
+	startReq.RemoteAddr = "192.0.2.1:1234"
+	startRec := httptest.NewRecorder()
+	e.mux.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusFound {
+		e.t.Fatalf("start status = %d", startRec.Code)
+	}
+	tx := cookieNamed(e.t, startRec, OAuthTxCookieName)
+	code, state := e.captureCode(startRec.Header().Get("Location"))
+	cookies := append([]*http.Cookie{tx}, extraCookies...)
+	return e.callback(provider, code, state, extra, cookies...)
+}
+
+func (e *oauthEnv) linkFakeUser() {
+	e.t.Helper()
+	if err := e.ids.Link(context.Background(), "acct_1", "user_1", e.fake.Issuer(), "user-sub-1"); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestOAuthCallbackSignsInByIssSub(t *testing.T) {
+	e := newOAuthEnv(t)
+	e.linkFakeUser()
+	rec := e.finishOAuth("google", "")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if rec.Header().Get("Location") != "/dash" {
+		t.Fatalf("Location = %q, want /dash", rec.Header().Get("Location"))
+	}
+	sess := cookieNamed(t, rec, SessionCookieName)
+	if sess.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("session SameSite = %v, want Lax", sess.SameSite)
+	}
+	claims, err := e.a.Tokens.Validate(sess.Value, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims.AccountID != "acct_1" || claims.UserID != "user_1" {
+		t.Fatalf("claims = %s/%s", claims.AccountID, claims.UserID)
+	}
+	if _, err := e.store.Check(context.Background(), claims.SessionID, "acct_1", "user_1"); err != nil {
+		t.Fatalf("Store.Check: %v", err)
+	}
+}
+
+func TestOAuthSessionHasNoProviderTokenFields(t *testing.T) {
+	var s Session
+	st := reflect.TypeOf(s)
+	for i := 0; i < st.NumField(); i++ {
+		name := strings.ToLower(st.Field(i).Name)
+		for _, bad := range []string{"accesstoken", "refreshtoken", "idtoken", "providertoken", "oauth"} {
+			if strings.Contains(name, bad) {
+				t.Errorf("Session has provider-token-like field %s", st.Field(i).Name)
+			}
+		}
 	}
 }
 

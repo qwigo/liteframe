@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -319,4 +320,171 @@ func (o *OAuth) serveStart(w http.ResponseWriter, r *http.Request) {
 
 	SetOAuthTxCookie(w, plainID)
 	http.Redirect(w, r, o.oauth2Config(p).AuthCodeURL(state, opts...), http.StatusFound)
+}
+
+// CallbackHandler returns GET /oauth/{provider}/callback.
+func (o *OAuth) CallbackHandler() http.Handler {
+	return http.HandlerFunc(o.serveCallback)
+}
+
+func (o *OAuth) serveCallback(w http.ResponseWriter, r *http.Request) {
+	setAuthCacheHeaders(w)
+	ClearOAuthTxCookie(w)
+	if o == nil || o.auth == nil || o.flows == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	name := r.PathValue("provider")
+	p, ok := o.providers[name]
+	if !ok {
+		o.failCallback(w, r, OAuthFailedMessage, "unknown provider")
+		return
+	}
+
+	txID, ok := ReadOAuthTxCookie(r)
+	if !ok {
+		o.failCallback(w, r, OAuthFailedMessage, "missing oauth-tx cookie")
+		return
+	}
+	flow, ok, err := o.flows.Take(r.Context(), txID)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if !ok {
+		o.failCallback(w, r, OAuthFailedMessage, "missing or expired flow")
+		return
+	}
+	if flow.Provider != name {
+		o.failCallback(w, r, OAuthFailedMessage, "provider mismatch")
+		return
+	}
+	if flow.State == "" || r.URL.Query().Get("state") != flow.State {
+		o.failCallback(w, r, OAuthFailedMessage, "state mismatch")
+		return
+	}
+	if iss := r.URL.Query().Get("iss"); iss != "" && iss != p.issuer {
+		o.failCallback(w, r, OAuthFailedMessage, "iss parameter mismatch")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		o.failCallback(w, r, OAuthFailedMessage, "missing code")
+		return
+	}
+
+	ctx := oidc.ClientContext(r.Context(), o.client)
+	tok, err := o.oauth2Config(p).Exchange(ctx, code, oauth2.VerifierOption(flow.Verifier))
+	if err != nil {
+		o.failCallback(w, r, OAuthFailedMessage, "token exchange")
+		return
+	}
+	rawID, _ := tok.Extra("id_token").(string)
+	if rawID == "" {
+		o.failCallback(w, r, OAuthFailedMessage, "missing id_token")
+		return
+	}
+	// Access and refresh tokens are intentionally not stored.
+
+	idt, err := p.oidc.Verifier(&oidc.Config{
+		ClientID:             p.clientID,
+		SupportedSigningAlgs: []string{oidc.RS256},
+		Now:                  o.clock.Now,
+	}).Verify(ctx, rawID)
+	if err != nil {
+		o.failCallback(w, r, OAuthFailedMessage, "id token verify")
+		return
+	}
+	if idt.Nonce == "" || idt.Nonce != flow.Nonce {
+		o.failCallback(w, r, OAuthFailedMessage, "nonce mismatch")
+		return
+	}
+
+	if flow.Reauth {
+		o.completeProviderReauth(w, r, flow, idt)
+		return
+	}
+
+	o.finishIdentity(w, r, flow, idt, txID)
+}
+
+func (o *OAuth) finishIdentity(w http.ResponseWriter, r *http.Request, flow Flow, idt *oidc.IDToken, txID string) {
+	if o.identity == nil {
+		o.failCallback(w, r, OAuthFailedMessage, "identity lookup is not configured")
+		return
+	}
+
+	accountID, userID, err := o.identity.Find(r.Context(), idt.Issuer, idt.Subject)
+	if err == nil {
+		if err := o.auth.CompleteLogin(w, r, accountID, userID, flow.Next, http.SameSiteLaxMode); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		o.auth.logSecurity(r, EventSignInSuccess, accountID, userID)
+		o.auth.notify(r, NotifyNewSignIn, accountID, userID)
+		return
+	}
+	if !errors.Is(err, ErrIdentityNotLinked) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	if flow.Invitation != "" && o.invitations != nil {
+		accountID, userID, err = o.invitations.Consume(r.Context(), flow.Invitation, txID)
+		if err != nil {
+			o.failCallback(w, r, OAuthFailedMessage, "invitation")
+			return
+		}
+		if err := o.identity.Link(r.Context(), accountID, userID, idt.Issuer, idt.Subject); err != nil {
+			o.failCallback(w, r, OAuthFailedMessage, "link invitation identity")
+			return
+		}
+		o.auth.notify(r, NotifyProviderLinked, accountID, userID)
+		if err := o.auth.CompleteLogin(w, r, accountID, userID, flow.Next, http.SameSiteLaxMode); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		o.auth.logSecurity(r, EventSignInSuccess, accountID, userID)
+		o.auth.notify(r, NotifyNewSignIn, accountID, userID)
+		return
+	}
+
+	if claims, sess, _, err := o.auth.lookupSession(r); err == nil && claims != nil && sess != nil {
+		o.pending.put(sess.AccountID, sess.UserID, claims.SessionID, idt.Issuer, idt.Subject)
+		http.Redirect(w, r, SafeNext(flow.Next), http.StatusSeeOther)
+		return
+	}
+
+	o.failCallback(w, r, OAuthNotLinkedMessage, "identity not linked")
+}
+
+func (o *OAuth) failCallback(w http.ResponseWriter, r *http.Request, message, reason string) {
+	if o != nil && o.auth != nil {
+		o.auth.logf("auth: oauth callback failed: %s", reason)
+		o.auth.logSecurity(r, EventSignInFailure, "", "")
+	}
+	q := url.Values{}
+	q.Set("error", message)
+	http.Redirect(w, r, "/login?"+q.Encode(), http.StatusSeeOther)
+}
+
+func (o *OAuth) completeProviderReauth(w http.ResponseWriter, r *http.Request, flow Flow, idt *oidc.IDToken) {
+	o.failCallback(w, r, OAuthFailedMessage, "provider reauth is not complete")
+}
+
+func (s *pendingLinkStore) put(accountID, userID, sessionID, iss, sub string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items[sessionID] = pendingLink{
+		Iss:       iss,
+		Sub:       sub,
+		AccountID: accountID,
+		UserID:    userID,
+		SessionID: sessionID,
+		ExpiresAt: s.clock.Now().Add(OAuthFlowTTL),
+	}
 }
