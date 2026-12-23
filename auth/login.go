@@ -171,6 +171,14 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 		_ = a.Store.Revoke(r.Context(), plain)
 		return err
 	}
+	if a.Tokens.dbsc {
+		ch, err := a.Store.AddChallenge(r.Context(), plain)
+		if err != nil {
+			_ = a.Store.Revoke(r.Context(), plain)
+			return err
+		}
+		w.Header().Set(headerSecureSessionRegistration, formatRegistrationHeader(ch))
+	}
 	SetSessionCookie(w, token, sameSite)
 	http.Redirect(w, r, SafeNext(next), http.StatusSeeOther)
 	return nil

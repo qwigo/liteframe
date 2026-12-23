@@ -10,6 +10,40 @@ import (
 	"time"
 )
 
+func testAuthDBSC(t *testing.T, clock *FakeClock) (*Authenticator, *MemoryStore) {
+	t.Helper()
+	if clock == nil {
+		clock = &FakeClock{}
+		clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	}
+	store := NewMemoryStore(clock, 0, 0, nil)
+	cfg := validConfig(t)
+	cfg.Clock = clock
+	cfg.DBSC = true
+	svc, err := NewTokenService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Authenticator{
+		Tokens:  svc,
+		Store:   store,
+		Limiter: NewMemoryLimiter(clock, 0),
+	}, store
+}
+
+func parseRegistrationChallenge(t *testing.T, header string) string {
+	t.Helper()
+	const prefix = `(ES256);path="/auth/dbsc/register";challenge="`
+	if !strings.HasPrefix(header, prefix) || !strings.HasSuffix(header, `"`) {
+		t.Fatalf("Secure-Session-Registration = %q, want %s<challenge>\"", header, prefix)
+	}
+	ch := strings.TrimSuffix(strings.TrimPrefix(header, prefix), `"`)
+	if ch == "" {
+		t.Fatal("registration header challenge is empty")
+	}
+	return ch
+}
+
 func TestConsumeChallengeReplayFails(t *testing.T) {
 	ctx := context.Background()
 	clock := &FakeClock{}
@@ -50,6 +84,64 @@ func TestConsumeChallengeExpiredFails(t *testing.T) {
 	clock.Advance(6 * time.Minute)
 	if err := store.ConsumeChallenge(ctx, plain, ch); err == nil {
 		t.Fatal("ConsumeChallenge() after 6 minutes succeeded, want failure")
+	}
+}
+
+func TestLoginOffersRegistrationWhenDBSCOn(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	a.Verifier = &stubVerifier{accountID: "acct_1", userID: "user_1"}
+
+	req := loginRequest("/", "user@example.test", "pw")
+	rec := httptest.NewRecorder()
+	a.LoginHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	header := rec.Header().Get(headerSecureSessionRegistration)
+	ch := parseRegistrationChallenge(t, header)
+	token := rec.Result().Cookies()[0].Value
+	claims, err := a.Tokens.Validate(token, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConsumeChallenge(context.Background(), claims.SessionID, ch); err != nil {
+		t.Fatalf("ConsumeChallenge(%q) error = %v", ch, err)
+	}
+}
+
+func TestOAuthLoginOffersRegistrationWhenDBSCOn(t *testing.T) {
+	e := newOAuthEnv(t)
+	e.a.Tokens.dbsc = true
+	e.linkFakeUser()
+	rec := e.finishOAuth("google", "")
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	header := rec.Header().Get(headerSecureSessionRegistration)
+	ch := parseRegistrationChallenge(t, header)
+	sess := cookieNamed(t, rec, SessionCookieName)
+	claims, err := e.a.Tokens.Validate(sess.Value, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.ConsumeChallenge(context.Background(), claims.SessionID, ch); err != nil {
+		t.Fatalf("ConsumeChallenge(%q) error = %v", ch, err)
+	}
+}
+
+func TestLoginOmitsRegistrationWhenDBSCOff(t *testing.T) {
+	a, _ := testAuth(t, nil)
+	a.Verifier = &stubVerifier{accountID: "acct_1", userID: "user_1"}
+	req := loginRequest("/", "user@example.test", "pw")
+	rec := httptest.NewRecorder()
+	a.LoginHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if got := rec.Header().Get(headerSecureSessionRegistration); got != "" {
+		t.Fatalf("Secure-Session-Registration = %q, want empty", got)
 	}
 }
 

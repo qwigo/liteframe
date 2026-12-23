@@ -17,3 +17,22 @@
 // Secure-Session-Skipped is a user-agent debug list in the draft; v4
 // forbids using it for access control, and we ignore it for access.
 package auth
+
+import "strconv"
+
+const (
+	// DBSCRegisterPath is the registration endpoint offered at login.
+	DBSCRegisterPath = "/auth/dbsc/register"
+	// DBSCRefreshPath is the refresh endpoint returned in registration JSON.
+	DBSCRefreshPath = "/auth/dbsc/refresh"
+
+	headerSecureSessionRegistration = "Secure-Session-Registration"
+	headerSecureSessionResponse     = "Secure-Session-Response"
+	headerSecureSessionChallenge    = "Secure-Session-Challenge"
+	headerSecSecureSessionID        = "Sec-Secure-Session-Id"
+	headerSecureSessionSkipped      = "Secure-Session-Skipped"
+)
+
+func formatRegistrationHeader(challenge string) string {
+	return `(ES256);path="` + DBSCRegisterPath + `";challenge=` + strconv.Quote(challenge)
+}
