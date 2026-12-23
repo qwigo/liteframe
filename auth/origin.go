@@ -1,6 +1,9 @@
 package auth
 
-import "net/http"
+import (
+	"fmt"
+	"net/http"
+)
 
 // hstsHeader is one year with includeSubDomains. Production hosts set
 // OriginConfig.EnableHSTS (and Config.EnableHSTS) because
@@ -15,27 +18,40 @@ type OriginConfig struct {
 	EnableHSTS     bool
 }
 
+// OriginConfig returns the Protect settings from Config. Protect does not
+// read Config itself; hosts must pass this value (or an OriginConfig they
+// build) into Protect.
+func (c Config) OriginConfig() OriginConfig {
+	origins := c.TrustedOrigins
+	if origins != nil {
+		origins = append([]string(nil), origins...)
+	}
+	return OriginConfig{
+		TrustedOrigins: origins,
+		EnableHSTS:     c.EnableHSTS,
+	}
+}
+
 // Protect wraps next with http.NewCrossOriginProtection. Trusted origins
 // come only from cfg.TrustedOrigins. There is no insecure bypass pattern.
-// Protect panics if a TrustedOrigins entry is not a valid origin
-// (scheme://host[:port] with no path), so the process does not start with
-// a half-configured wrapper.
+// An invalid TrustedOrigins entry returns an error so the process does not
+// start with a half-configured wrapper.
 //
 // When EnableHSTS is true, every response, including 403 rejections,
 // includes Strict-Transport-Security.
-func Protect(next http.Handler, cfg OriginConfig) http.Handler {
+func Protect(next http.Handler, cfg OriginConfig) (http.Handler, error) {
 	cop := http.NewCrossOriginProtection()
 	for _, origin := range cfg.TrustedOrigins {
 		if err := cop.AddTrustedOrigin(origin); err != nil {
-			panic("auth: trusted origin " + origin + ": " + err.Error())
+			return nil, fmt.Errorf("auth: trusted origin %q: %w", origin, err)
 		}
 	}
 	inner := cop.Handler(next)
 	if !cfg.EnableHSTS {
-		return inner
+		return inner, nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Strict-Transport-Security", hstsHeader)
 		inner.ServeHTTP(w, r)
-	})
+	}), nil
 }

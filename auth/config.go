@@ -41,11 +41,11 @@ type Config struct {
 	IdleTimeout time.Duration
 	// Clock is used for iat/exp and validation. Nil means RealClock.
 	Clock Clock
-	// TrustedOrigins are extra origins passed to Protect. Empty by default.
+	// TrustedOrigins are extra origins for Protect via Config.OriginConfig.
+	// Empty by default. Protect does not read Config directly.
 	TrustedOrigins []string
-	// EnableHSTS adds Strict-Transport-Security on Protect responses.
-	// Default false; enable in production because CrossOriginProtection
-	// depends on HTTPS.
+	// EnableHSTS is copied by Config.OriginConfig for Protect. Default false;
+	// enable in production because CrossOriginProtection depends on HTTPS.
 	EnableHSTS bool
 }
 
