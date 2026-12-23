@@ -99,3 +99,20 @@ func TestSignValidateRoundTrip(t *testing.T) {
 		t.Fatalf("payload aud = %s, want JSON string \"acct_1\"", payload["aud"])
 	}
 }
+
+func TestSignArbitraryHelperAcceptedWhenCorrect(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustService(t, clock)
+	key := svc.keys[svc.activeKID]
+	token := signArbitrary(t, key, standardHeader(sessionTyp, svc.activeKID), standardClaims(t0.Unix(), nil))
+	got, err := svc.Validate(token, sessionTyp)
+	if err != nil {
+		t.Fatalf("Validate() error = %v, helper output should be accepted", err)
+	}
+	if got == nil || got.AccountID != "acct_1" || got.UserID != "user_1" ||
+		got.SessionID != "sess_1" || got.RotationID != "rid_1" {
+		t.Fatalf("Validate() claims = %+v, want test IDs", got)
+	}
+}
