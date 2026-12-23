@@ -1,0 +1,109 @@
+package auth
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// originRequest builds a request the way Go's CrossOriginProtection tests
+// do, clearing URL.Scheme/Host so Host is taken from the URL (go.dev/issue/73151).
+func originRequest(method, target string) *http.Request {
+	req := httptest.NewRequest(method, target, nil)
+	req.URL.Scheme = ""
+	req.URL.Host = ""
+	return req
+}
+
+type originProbe struct {
+	logoutGets  int
+	logoutPosts int
+}
+
+func (p *originProbe) handler() http.Handler {
+	mux := http.NewServeMux()
+	ok := func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}
+	mux.HandleFunc("GET /{$}", ok)
+	mux.HandleFunc("POST /login", ok)
+	mux.HandleFunc("GET /logout", func(w http.ResponseWriter, r *http.Request) {
+		p.logoutGets++
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
+		p.logoutPosts++
+		w.WriteHeader(http.StatusOK)
+	})
+	return mux
+}
+
+func TestProtectRejectsCrossSitePOST(t *testing.T) {
+	const hostURL = "https://example.test"
+	cases := []struct {
+		name         string
+		method       string
+		path         string
+		secFetchSite string
+		origin       string
+		wantStatus   int
+		wantPost     int
+	}{
+		{
+			name:         "POST /login Sec-Fetch-Site cross-site",
+			method:       http.MethodPost,
+			path:         "/login",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:         "POST /logout Sec-Fetch-Site same-site",
+			method:       http.MethodPost,
+			path:         "/logout",
+			secFetchSite: "same-site",
+			wantStatus:   http.StatusForbidden,
+		},
+		{
+			name:       "POST /login mismatched Origin",
+			method:     http.MethodPost,
+			path:       "/login",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:         "POST /login Sec-Fetch-Site same-origin",
+			method:       http.MethodPost,
+			path:         "/login",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+		},
+		{
+			name:         "GET /logout cross-site allowed",
+			method:       http.MethodGet,
+			path:         "/logout",
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusOK,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &originProbe{}
+			h := Protect(p.handler(), OriginConfig{})
+			req := originRequest(tc.method, hostURL+tc.path)
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if p.logoutPosts != 0 {
+				t.Fatalf("POST /logout handler ran %d times, want 0 for this case", p.logoutPosts)
+			}
+		})
+	}
+}
