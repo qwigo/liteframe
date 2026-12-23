@@ -20,12 +20,97 @@ func moduleRootGoMod(t *testing.T) string {
 
 func TestModuleMetadata(t *testing.T) {
 	text := readGoMod(t)
-	mod, goVer := parseGoModHeader(text)
+	mod, goVer, toolchain := parseGoModHeader(text)
 	if mod != "github.com/qwigo/liteframe" {
 		t.Fatalf("module path: want github.com/qwigo/liteframe, got %q", mod)
 	}
 	if !goVersionAtLeast(goVer, 1, 27, 5) {
 		t.Fatalf("go version must be 1.27.5 or later on 1.27 (never below 1.27.5); go.mod has %q", goVer)
+	}
+	if toolchain != "" && toolchain != "go1.27.5" {
+		t.Fatalf("toolchain, if present, must be go1.27.5; go.mod has %q", toolchain)
+	}
+}
+
+func TestGoRuntimeVersion(t *testing.T) {
+	v := runtime.Version()
+	got, ok := strings.CutPrefix(v, "go")
+	if !ok {
+		t.Fatalf("runtime.Version() %q is not a goX.Y.Z string", v)
+	}
+	if !goVersionAtLeast(got, 1, 27, 5) {
+		t.Fatalf("running toolchain must be Go 1.27.5 or later; got %s", v)
+	}
+}
+
+func TestGoVersionFloor(t *testing.T) {
+	cases := []struct {
+		name    string
+		version string
+		ok      bool
+	}{
+		{name: "1.27.5", version: "1.27.5", ok: true},
+		{name: "1.27.6", version: "1.27.6", ok: true},
+		{name: "1.28.0", version: "1.28.0", ok: true},
+		{name: "1.27.4", version: "1.27.4", ok: false},
+		{name: "1.27", version: "1.27", ok: false},
+		{name: "1.26.12", version: "1.26.12", ok: false},
+		{name: "1.26", version: "1.26", ok: false},
+		{name: "empty", version: "", ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := goVersionAtLeast(tc.version, 1, 27, 5); got != tc.ok {
+				t.Fatalf("goVersionAtLeast(%q, 1.27.5) = %v, want %v", tc.version, got, tc.ok)
+			}
+		})
+	}
+}
+
+func TestModuleVersionFloor(t *testing.T) {
+	cases := []struct {
+		got string
+		min string
+		ok  bool
+	}{
+		{got: "v5.4.0", min: "v5.4.0", ok: true},
+		{got: "v5.4.1", min: "v5.4.0", ok: true},
+		{got: "v5.3.0", min: "v5.4.0", ok: false},
+		{got: "v3.22.0", min: "v3.22.0", ok: true},
+		{got: "v3.21.0", min: "v3.22.0", ok: false},
+		{got: "v0.38.0", min: "v0.38.0", ok: true},
+		{got: "v0.37.0", min: "v0.38.0", ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.got+"_vs_"+tc.min, func(t *testing.T) {
+			if got := moduleVersionAtLeast(tc.got, tc.min); got != tc.ok {
+				t.Fatalf("moduleVersionAtLeast(%s, %s) = %v, want %v", tc.got, tc.min, got, tc.ok)
+			}
+		})
+	}
+}
+
+func TestParseRequiresIgnoresIndirectAndFlagsExtras(t *testing.T) {
+	text := `
+module github.com/qwigo/liteframe
+
+go 1.27.5
+
+require (
+	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/coreos/go-oidc/v3 v3.22.0
+	golang.org/x/oauth2 v0.38.0
+	github.com/stretchr/testify v1.10.0
+)
+
+require github.com/go-jose/go-jose/v4 v4.1.8 // indirect
+`
+	direct := directRequires(parseRequires(text))
+	if _, ok := direct["github.com/stretchr/testify"]; !ok {
+		t.Fatal("expected testify to be parsed as a direct require")
+	}
+	if _, ok := direct["github.com/go-jose/go-jose/v4"]; ok {
+		t.Fatal("indirect go-jose must not be treated as a direct require")
 	}
 }
 
@@ -74,9 +159,9 @@ func readGoMod(t *testing.T) string {
 	return string(data)
 }
 
-func parseGoModHeader(text string) (module, goVersion string) {
+func parseGoModHeader(text string) (module, goVersion, toolchain string) {
 	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(line, "\r"))
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
@@ -93,9 +178,13 @@ func parseGoModHeader(text string) (module, goVersion string) {
 			if goVersion == "" {
 				goVersion = fields[1]
 			}
+		case "toolchain":
+			if toolchain == "" {
+				toolchain = fields[1]
+			}
 		}
 	}
-	return module, goVersion
+	return module, goVersion, toolchain
 }
 
 type goModRequire struct {
