@@ -247,3 +247,24 @@ func TestValidateRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateAcceptsIatFiveSecondsInFuture(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustService(t, clock)
+	key := svc.keys[svc.activeKID]
+	now := t0.Unix()
+	token := signArbitrary(t, key, standardHeader(sessionTyp, svc.activeKID), standardClaims(now, map[string]any{"iat": now + 5}))
+	got, err := svc.Validate(token, sessionTyp)
+	if err != nil {
+		t.Fatalf("Validate() error = %v, want accept iat 5s in the future", err)
+	}
+	if got == nil {
+		t.Fatal("Validate() claims = nil")
+	}
+
+	future := signArbitrary(t, key, standardHeader(sessionTyp, svc.activeKID), standardClaims(now, map[string]any{"iat": now + 31}))
+	claims, err := svc.Validate(future, sessionTyp)
+	assertInvalidToken(t, claims, err)
+}
