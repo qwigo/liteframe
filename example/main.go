@@ -1,6 +1,6 @@
-// Command example wires TokenService, MemoryStore, Protect, RequireLogin,
-// RequireRecentAuth, ReauthHandler, login/logout, and optional Google and
-// Microsoft OAuth handlers from the host environment.
+// Command example wires TokenService, MemoryStore, Protect, SecurityHeaders,
+// RequireLogin, RequireRecentAuth, ReauthHandler, login/logout, and optional
+// Google and Microsoft OAuth handlers from the host environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -32,7 +32,10 @@
 //
 // Protect wraps the whole application, including /login and /logout. Set
 // Config.EnableHSTS in production (COP depends on HTTPS). TrustedOrigins
-// stays empty unless the host lists extra origins explicitly.
+// stays empty unless the host lists extra origins explicitly. Apply
+// SecurityHeaders inside Protect so every response, including login and
+// logout, carries the spec CSP. Hosts include HTMXConfigMeta in the base
+// layout; do not loosen script-src or style-src, and do not add script nonces.
 //
 // This example does not ship a login HTML page or user table. Hosts render
 // /login and implement PasswordVerifier and IdentityLookup persistence.
@@ -109,7 +112,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	handler, err := auth.Protect(mux, cfg.OriginConfig())
+	handler, err := auth.Protect(auth.SecurityHeaders(mux), cfg.OriginConfig())
 	if err != nil {
 		log.Fatal(err)
 	}

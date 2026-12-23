@@ -55,6 +55,7 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"MemoryStore",
 		"single-process",
 		"Protect",
+		"SecurityHeaders",
 		"OriginConfig",
 		"RequireLogin",
 		"RequireRecentAuth",
