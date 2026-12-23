@@ -28,6 +28,30 @@ func TestExampleSourceHasNoSecrets(t *testing.T) {
 	}
 }
 
+func TestReadmeHostCSPDuties(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, want := range []string{
+		"SecurityHeaders",
+		"HTMXConfigMeta",
+		"html/template",
+		"template.HTML",
+		"@alpinejs/csp",
+		"Alpine.data",
+		".htmx-indicator",
+		"chromedp",
+		"AccountScope",
+		"404",
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("README.md missing %q", want)
+		}
+	}
+}
+
 func TestExampleAndReadmeHaveNoOAuthSecretValues(t *testing.T) {
 	files := []string{"main.go", filepath.Join("..", "README.md")}
 	for _, path := range files {

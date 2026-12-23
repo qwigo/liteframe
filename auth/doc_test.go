@@ -17,6 +17,11 @@ func TestPackageCommentRemainingCapabilities(t *testing.T) {
 		"stolen cookie",
 		"device binding",
 		"does not claim to be secure",
+		"SecurityHeaders",
+		"html/template",
+		"template.HTML",
+		"AccountScope",
+		"chromedp",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("doc.go missing %q", want)
