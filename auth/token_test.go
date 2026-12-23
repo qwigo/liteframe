@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -99,6 +101,32 @@ func TestSignValidateRoundTrip(t *testing.T) {
 	}
 	if string(payload["aud"]) != `"acct_1"` {
 		t.Fatalf("payload aud = %s, want JSON string \"acct_1\"", payload["aud"])
+	}
+}
+
+func TestSignKeepsExplicitExpiry(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustService(t, clock)
+
+	originalExp := t0.Add(3 * time.Hour)
+	in := testClaims()
+	in.ExpiresAt = jwt.NewNumericDate(originalExp)
+	clock.Advance(10 * time.Minute)
+	token, err := svc.Sign(sessionTyp, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Validate(token, sessionTyp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExpiresAt == nil || !got.ExpiresAt.Time.Equal(originalExp) {
+		t.Fatalf("exp = %v, want original %v", got.ExpiresAt, originalExp)
+	}
+	if got.IssuedAt == nil || !got.IssuedAt.Time.Equal(clock.Now()) {
+		t.Fatalf("iat = %v, want %v", got.IssuedAt, clock.Now())
 	}
 }
 

@@ -45,8 +45,8 @@ type Authenticator struct {
 }
 
 // RequireLogin wraps next so that only requests with a valid session JWT
-// and a live store record proceed. Check order: token, session, (device
-// later), (rotation later).
+// and a live store record proceed. Check order: token, session, rotation,
+// (device later).
 func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setAuthCacheHeaders(w)
@@ -54,7 +54,7 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		claims, carried, err := a.authenticate(r)
+		claims, sess, rot, carried, err := a.authenticate(r)
 		if err != nil {
 			if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
 				writeUnauthenticated(w, r, carried)
@@ -63,27 +63,69 @@ func (a *Authenticator) RequireLogin(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		if rot.Status == RotationReuse {
+			writeUnauthenticated(w, r, carried)
+			return
+		}
+		if rot.IssuePendingToken {
+			if err := a.writePendingCookie(w, claims, rot.PendingRID); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
 		r = r.WithContext(withClaims(r.Context(), claims))
+		r = r.WithContext(withSession(r.Context(), sess))
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, carried bool, err error) {
+func (a *Authenticator) writePendingCookie(w http.ResponseWriter, claims *Claims, pendingRID string) error {
+	next := Claims{
+		AccountID:  claims.AccountID,
+		UserID:     claims.UserID,
+		SessionID:  claims.SessionID,
+		RotationID: pendingRID,
+		ExpiresAt:  claims.ExpiresAt,
+	}
+	token, err := a.Tokens.Sign(TokenTypeSession, next)
+	if err != nil {
+		return err
+	}
+	SetSessionCookie(w, token, http.SameSiteStrictMode)
+	return nil
+}
+
+func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, sess *Session, rot RotationOutcome, carried bool, err error) {
+	claims, sess, carried, err = a.lookupSession(r)
+	if err != nil {
+		return claims, sess, rot, carried, err
+	}
+	rot, err = a.Store.CompareRotation(r.Context(), claims.SessionID, claims.RotationID)
+	if err != nil {
+		return claims, sess, rot, carried, err
+	}
+	if rot.Status == RotationReuse {
+		return claims, sess, rot, carried, ErrNoSession
+	}
+	return claims, sess, rot, carried, nil
+}
+
+func (a *Authenticator) lookupSession(r *http.Request) (claims *Claims, sess *Session, carried bool, err error) {
 	cookies := r.CookiesNamed(SessionCookieName)
 	carried = len(cookies) > 0
 	if len(cookies) != 1 {
-		return nil, carried, ErrNoSession
+		return nil, nil, carried, ErrNoSession
 	}
 	token := cookies[0].Value
 	claims, err = a.Tokens.Validate(token, TokenTypeSession)
 	if err != nil {
-		return nil, carried, err
+		return nil, nil, carried, err
 	}
-	_, err = a.Store.Check(r.Context(), claims.SessionID, claims.AccountID, claims.UserID)
+	sess, err = a.Store.Check(r.Context(), claims.SessionID, claims.AccountID, claims.UserID)
 	if err != nil {
-		return nil, carried, err
+		return claims, nil, carried, err
 	}
-	return claims, carried, nil
+	return claims, sess, carried, nil
 }
 
 func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bool) {

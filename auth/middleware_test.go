@@ -194,6 +194,9 @@ func TestRequireLoginValidSession(t *testing.T) {
 			t.Error("ClaimsFromContext missing")
 		}
 		saw = c
+		if _, ok := SessionFromContext(r.Context()); !ok {
+			t.Error("SessionFromContext missing")
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -321,6 +324,123 @@ func TestRequireLoginGarbageCookieClears(t *testing.T) {
 	c := rec.Result().Cookies()
 	if len(c) != 1 || c[0].Name != SessionCookieName || c[0].MaxAge >= 0 {
 		t.Fatalf("clear cookie = %+v", c)
+	}
+}
+
+func sessionCookieValue(t *testing.T, rec *httptest.ResponseRecorder) (string, bool) {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == SessionCookieName && c.Value != "" && c.MaxAge >= 0 {
+			return c.Value, true
+		}
+	}
+	return "", false
+}
+
+func TestRequireLoginIssuesSamePendingRIDAndOriginalExp(t *testing.T) {
+	clock := &FakeClock{}
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock.Set(t0)
+	a, store := testAuth(t, clock)
+	_, token := issueSession(t, a, store, "acct_1", "user_1")
+	orig, err := a.Tokens.Validate(token, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if orig.ExpiresAt == nil {
+		t.Fatal("original token missing exp")
+	}
+	origExp := orig.ExpiresAt.Time
+
+	h := a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	clock.Advance(10 * time.Minute)
+
+	req1 := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req1.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("request 1 status = %d, want 200", rec1.Code)
+	}
+	cookie1, ok := sessionCookieValue(t, rec1)
+	if !ok {
+		t.Fatal("request 1 missing pending Set-Cookie")
+	}
+	c1, err := a.Tokens.Validate(cookie1, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.RotationID == orig.RotationID {
+		t.Fatal("pending rid must differ from the current rid")
+	}
+	if c1.ExpiresAt == nil || !c1.ExpiresAt.Time.Equal(origExp) {
+		t.Fatalf("request 1 exp = %v, want original %v", c1.ExpiresAt, origExp)
+	}
+	if rec1.Result().Cookies()[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("SameSite = %v, want Strict", rec1.Result().Cookies()[0].SameSite)
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req2.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("request 2 status = %d, want 200", rec2.Code)
+	}
+	cookie2, ok := sessionCookieValue(t, rec2)
+	if !ok {
+		t.Fatal("request 2 missing pending Set-Cookie")
+	}
+	c2, err := a.Tokens.Validate(cookie2, TokenTypeSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.RotationID != c1.RotationID {
+		t.Fatalf("request 2 rid = %q, want the same pending %q", c2.RotationID, c1.RotationID)
+	}
+	if c2.ExpiresAt == nil || !c2.ExpiresAt.Time.Equal(origExp) {
+		t.Fatalf("request 2 exp = %v, want original %v", c2.ExpiresAt, origExp)
+	}
+}
+
+func TestRequireLoginReuseClearsCookie(t *testing.T) {
+	a, store := testAuth(t, nil)
+	plain, rec, err := store.Create(context.Background(), CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := a.Tokens.Sign(TokenTypeSession, Claims{
+		AccountID:  rec.AccountID,
+		UserID:     rec.UserID,
+		SessionID:  plain,
+		RotationID: "stolen-old",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	h := a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	recw := httptest.NewRecorder()
+	h.ServeHTTP(recw, req)
+	if called {
+		t.Fatal("handler called after reuse")
+	}
+	if recw.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", recw.Code)
+	}
+	if recw.Header().Get("Set-Cookie") == "" {
+		t.Fatal("reuse must clear the session cookie")
+	}
+	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Check after reuse = %v, want ErrNoSession", err)
 	}
 }
 

@@ -169,7 +169,7 @@ func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, ac
 }
 
 func (a *Authenticator) validSessionID(r *http.Request) string {
-	claims, _, err := a.authenticate(r)
+	claims, _, _, err := a.lookupSession(r)
 	if err != nil || claims == nil {
 		return ""
 	}
