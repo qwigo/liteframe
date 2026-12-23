@@ -1,0 +1,76 @@
+package auth
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestSetSessionCookieStrictAttributes(t *testing.T) {
+	const token = "session.jwt.token"
+	rec := httptest.NewRecorder()
+	SetSessionCookie(rec, token, http.SameSiteStrictMode)
+
+	if SessionCookieName != "__Host-session" {
+		t.Fatalf("SessionCookieName = %q, want __Host-session", SessionCookieName)
+	}
+	c := parseSingleSetCookie(t, rec)
+	if c.Name != SessionCookieName {
+		t.Fatalf("Name = %q, want %q", c.Name, SessionCookieName)
+	}
+	if c.Value != token {
+		t.Fatalf("Value = %q, want %q", c.Value, token)
+	}
+	if c.Path != "/" {
+		t.Fatalf("Path = %q, want /", c.Path)
+	}
+	if c.Domain != "" {
+		t.Fatalf("Domain = %q, want empty", c.Domain)
+	}
+	if !c.HttpOnly {
+		t.Fatal("HttpOnly = false, want true")
+	}
+	if !c.Secure {
+		t.Fatal("Secure = false, want true")
+	}
+	if c.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("SameSite = %v, want Strict", c.SameSite)
+	}
+	if c.MaxAge != 0 {
+		t.Fatalf("MaxAge = %d, want 0 (session cookie, no Max-Age)", c.MaxAge)
+	}
+	if !c.Expires.IsZero() {
+		t.Fatalf("Expires = %v, want unset", c.Expires)
+	}
+
+	raw := rawSetCookie(t, rec)
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "domain=") {
+		t.Fatalf("raw Set-Cookie has Domain=: %s", raw)
+	}
+	if strings.Contains(lower, "max-age=") {
+		t.Fatalf("raw Set-Cookie has Max-Age=: %s", raw)
+	}
+	if strings.Contains(lower, "expires=") {
+		t.Fatalf("raw Set-Cookie has Expires=: %s", raw)
+	}
+}
+
+func parseSingleSetCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("Set-Cookie count = %d, want 1 (headers=%v)", len(cookies), rec.Result().Header["Set-Cookie"])
+	}
+	return cookies[0]
+}
+
+func rawSetCookie(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	vals := rec.Result().Header.Values("Set-Cookie")
+	if len(vals) != 1 {
+		t.Fatalf("Set-Cookie headers = %d, want 1", len(vals))
+	}
+	return vals[0]
+}
