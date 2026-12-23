@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,6 +66,47 @@ func TestLogoutResponseHasCSP(t *testing.T) {
 		t.Fatalf("status = %d, want 303", rec.Code)
 	}
 	assertSecurityHeaders(t, rec)
+}
+
+func TestHTMXConfigMetaJSON(t *testing.T) {
+	html := HTMXConfigMeta()
+	if !strings.Contains(html, `name="htmx-config"`) {
+		t.Fatalf("HTMXConfigMeta() missing name=htmx-config: %s", html)
+	}
+	start := strings.Index(html, `content='`)
+	if start < 0 {
+		t.Fatalf("HTMXConfigMeta() missing content attribute: %s", html)
+	}
+	raw := html[start+len(`content='`):]
+	end := strings.Index(raw, `'`)
+	if end < 0 {
+		t.Fatalf("HTMXConfigMeta() unclosed content attribute: %s", html)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(raw[:end]), &cfg); err != nil {
+		t.Fatalf("HTMXConfigMeta() JSON: %v (%s)", err, raw[:end])
+	}
+	want := map[string]any{
+		"selfRequestsOnly":       true,
+		"allowEval":              false,
+		"allowScriptTags":        false,
+		"includeIndicatorStyles": false,
+		"historyCacheSize":       float64(0),
+		"refreshOnHistoryMiss":   true,
+	}
+	for k, v := range want {
+		got, ok := cfg[k]
+		if !ok {
+			t.Errorf("missing %s", k)
+			continue
+		}
+		if got != v {
+			t.Errorf("%s = %#v, want %#v", k, got, v)
+		}
+	}
+	if len(cfg) != len(want) {
+		t.Errorf("JSON keys = %v, want %d keys", cfg, len(want))
+	}
 }
 
 func TestHeadersSourceHasNoUnsafeInlineOrEval(t *testing.T) {
