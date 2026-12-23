@@ -153,11 +153,13 @@ func moduleVersionAtLeast(got, min string) bool {
 	if !gOK || !mOK {
 		return false
 	}
-	return goVersionAtLeast(formatDotted(gMaj, gMin, gPatch), mMaj, mMin, mPatch)
-}
-
-func formatDotted(major, minor, patch int) string {
-	return strconv.Itoa(major) + "." + strconv.Itoa(minor) + "." + strconv.Itoa(patch)
+	if gMaj != mMaj {
+		return gMaj > mMaj
+	}
+	if gMin != mMin {
+		return gMin > mMin
+	}
+	return gPatch >= mPatch
 }
 
 func goVersionAtLeast(version string, minMajor, minMinor, minPatch int) bool {
