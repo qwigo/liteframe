@@ -84,10 +84,12 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 	ipk := "ip:" + ipKey(ip)
 
 	if retry, ok := a.allowKey(acctKey, AccountFailureLimit); !ok {
+		a.logSecurity(r, EventRateLimited, claims.AccountID, claims.UserID)
 		writeRateLimited(w, retry)
 		return
 	}
 	if retry, ok := a.allowKey(ipk, IPFailureLimit); !ok {
+		a.logSecurity(r, EventRateLimited, claims.AccountID, claims.UserID)
 		writeRateLimited(w, retry)
 		return
 	}

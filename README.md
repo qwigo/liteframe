@@ -30,7 +30,8 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 
 `example/main.go` constructs `TokenService`, an in-memory session store,
 `Protect` (cross-origin protection around the whole mux), `RequireLogin`,
-and POST `/login` and `/logout` from:
+`RequireRecentAuth` on a stub `/settings/email`, POST `/login`, `/logout`,
+and `/reauth`, and GET `/sessions` from:
 
 - `LITEFRAME_ISSUER`
 - `LITEFRAME_ACTIVE_KID`
@@ -38,8 +39,8 @@ and POST `/login` and `/logout` from:
 
 `MemoryStore` and `MemoryLimiter` are for tests and single-process
 development only. They are not cross-process atomic. Do not commit key
-values. Hosts implement `PasswordVerifier` and render `/login`; liteframe
-does not ship a login page or user table.
+values. Hosts implement `PasswordVerifier` and `Notifier`, and render
+`/login` and `/reauth`; liteframe does not ship those pages or a user table.
 
 The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
 no `Domain`). Wrap the application with `auth.Protect`; enable HSTS in

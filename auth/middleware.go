@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,6 +41,11 @@ type Authenticator struct {
 	// Logf logs operational messages without session IDs or tokens.
 	// Nil uses the standard log package.
 	Logf func(format string, args ...any)
+	// Notifier is the host email (or other) notifier. Nil is a no-op.
+	// Errors from Notifier do not change HTTP status.
+	Notifier Notifier
+	// Logger is used for structured security events. Nil uses slog.Default.
+	Logger *slog.Logger
 
 	hashCh chan struct{} // lazy semaphore; see hashSlots
 }
@@ -105,6 +111,12 @@ func (a *Authenticator) authenticate(r *http.Request) (claims *Claims, sess *Ses
 		return claims, sess, rot, carried, err
 	}
 	if rot.Status == RotationReuse {
+		account, user := "", ""
+		if claims != nil {
+			account, user = claims.AccountID, claims.UserID
+		}
+		a.logSecurity(r, EventReuse, account, user)
+		a.notify(r, NotifyReuseDetected, account, user)
 		return claims, sess, rot, carried, ErrNoSession
 	}
 	return claims, sess, rot, carried, nil

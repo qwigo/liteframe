@@ -116,5 +116,9 @@ func (a *Authenticator) RevokeSession(r *http.Request, publicID string) error {
 	if !ok {
 		return ErrNoSession
 	}
-	return a.Store.RevokeByPublicID(r.Context(), claims.AccountID, claims.UserID, publicID)
+	if err := a.Store.RevokeByPublicID(r.Context(), claims.AccountID, claims.UserID, publicID); err != nil {
+		return err
+	}
+	a.logSecurity(r, EventRevocation, claims.AccountID, claims.UserID)
+	return nil
 }
