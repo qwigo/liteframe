@@ -5,9 +5,19 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"testing"
 	"time"
 )
+
+type stubStatus struct {
+	disabled bool
+	err      error
+}
+
+func (s stubStatus) Disabled(ctx context.Context, accountID, userID string) (bool, error) {
+	return s.disabled, s.err
+}
 
 func TestMemoryStoreCreateCheck(t *testing.T) {
 	ctx := context.Background()
@@ -63,4 +73,102 @@ func TestMemoryStoreCreateCheck(t *testing.T) {
 	if id2 == "" || id2 == id1 {
 		t.Fatalf("second Create() ID = %q, want a different non-empty ID from %q", id2, id1)
 	}
+}
+
+func TestMemoryStoreCheckRejectsMismatchTimeoutsDisabled(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+
+	t.Run("account mismatch", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		store := NewMemoryStore(clock, 0, 0, nil)
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_other", "user_1")
+		if !errors.Is(err, ErrNoSession) {
+			t.Fatalf("Check(other account) error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("user mismatch", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		store := NewMemoryStore(clock, 0, 0, nil)
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_1", "user_other")
+		if !errors.Is(err, ErrNoSession) {
+			t.Fatalf("Check(other user) error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("idle timeout", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		store := NewMemoryStore(clock, time.Hour, 12*time.Hour, nil)
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Hour + time.Second)
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, ErrNoSession) {
+			t.Fatalf("Check after idle timeout error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("absolute timeout", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		// Idle longer than absolute so last-seen remaining "fresh" cannot save it.
+		store := NewMemoryStore(clock, 24*time.Hour, 12*time.Hour, nil)
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(12*time.Hour + time.Second)
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, ErrNoSession) {
+			t.Fatalf("Check after absolute timeout error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("disabled principal", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		store := NewMemoryStore(clock, 0, 0, stubStatus{disabled: true})
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, ErrNoSession) {
+			t.Fatalf("Check(disabled) error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("status checker error is not ErrNoSession", func(t *testing.T) {
+		clock := &FakeClock{}
+		clock.Set(t0)
+		store := NewMemoryStore(clock, 0, 0, stubStatus{err: io.ErrUnexpectedEOF})
+		id, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if err == nil {
+			t.Fatal("Check() error = nil, want status checker error")
+		}
+		if errors.Is(err, ErrNoSession) {
+			t.Fatal("status checker error must not be converted to ErrNoSession")
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Check() error = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
 }

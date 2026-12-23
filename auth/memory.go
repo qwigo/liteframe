@@ -75,7 +75,10 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 	return plain, cloneSession(rec), nil
 }
 
-// Check returns the session for plainSessionID. Missing records are ErrNoSession.
+// Check returns the session for plainSessionID. Missing records, account or
+// user mismatch, idle or absolute timeout, and a disabled principal are
+// ErrNoSession. A PrincipalStatus error is returned as-is so callers can fail
+// closed.
 func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -85,6 +88,25 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 	rec, ok := s.sessions[hashSessionID(plainSessionID)]
 	if !ok {
 		return nil, ErrNoSession
+	}
+	if rec.AccountID != accountID || rec.UserID != userID {
+		return nil, ErrNoSession
+	}
+	now := s.clock.Now()
+	if now.Sub(rec.LastSeenAt) > s.idle {
+		return nil, ErrNoSession
+	}
+	if now.Sub(rec.CreatedAt) > s.absolute {
+		return nil, ErrNoSession
+	}
+	if s.status != nil {
+		disabled, err := s.status.Disabled(ctx, accountID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if disabled {
+			return nil, ErrNoSession
+		}
 	}
 	return cloneSession(rec), nil
 }
