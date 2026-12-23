@@ -1,1 +1,27 @@
 # liteframe
+
+Go module: [`github.com/qwigo/liteframe`](https://github.com/qwigo/liteframe)
+
+JWT cookie session library for a server-rendered Go web app. This is the public library repo for [epic #1](https://github.com/qwigo/liteframe/issues/1).
+
+## Requirements
+
+- Go **1.27.5** or a later 1.27 patch (do not use a 1.28 RC)
+
+```bash
+go test ./...
+```
+
+CI also runs `go vet ./...`, `go test -race ./...`, and `govulncheck ./...`.
+
+## Secrets (public repository)
+
+This repository is **public**. Never commit signing keys, OAuth client secrets, connection strings with credentials, `.env` files with values, or example key material.
+
+Generate a session signing key locally (at least 32 bytes of random data, then base64):
+
+```bash
+openssl rand -base64 32
+```
+
+Keep the output in the host app's secret store or environment. Do not paste it into this repo, issues, or pull requests.
