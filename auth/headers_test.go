@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,6 +108,53 @@ func TestHTMXConfigMetaJSON(t *testing.T) {
 	}
 	if len(cfg) != len(want) {
 		t.Errorf("JSON keys = %v, want %d keys", cfg, len(want))
+	}
+}
+
+func TestHTMLTemplateEscapesUserScript(t *testing.T) {
+	tpl := template.Must(template.New("p").Parse(`<p>{{.User}}</p>`))
+	var buf bytes.Buffer
+	if err := tpl.Execute(&buf, map[string]string{
+		"User": `"><script>alert(1)</script>`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "<script>") {
+		t.Fatalf("unescaped script in output: %s", out)
+	}
+	if !strings.Contains(out, "&lt;script&gt;") {
+		t.Fatalf("expected escaped script, got %s", out)
+	}
+}
+
+func TestHTMLTemplateEscapesHXOnInText(t *testing.T) {
+	tpl := template.Must(template.New("p").Parse(`<p>{{.User}}</p>`))
+	var buf bytes.Buffer
+	if err := tpl.Execute(&buf, map[string]string{
+		"User": `hx-on:click=alert(1)`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "<script>") {
+		t.Fatalf("unescaped script in output: %s", out)
+	}
+	if out != `<p>hx-on:click=alert(1)</p>` {
+		t.Fatalf("text context output = %q", out)
+	}
+
+	attr := template.Must(template.New("a").Parse(`<div class="{{.User}}"></div>`))
+	buf.Reset()
+	if err := attr.Execute(&buf, map[string]string{
+		"User": `" hx-on:click=alert(1)`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attrOut := buf.String()
+	wantAttr := `<div class="&#34; hx-on:click=alert(1)"></div>`
+	if attrOut != wantAttr {
+		t.Fatalf("attribute context output = %q, want %q", attrOut, wantAttr)
 	}
 }
 
