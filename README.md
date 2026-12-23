@@ -31,11 +31,34 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 `example/main.go` constructs `TokenService`, an in-memory session store,
 `Protect` (cross-origin protection around the whole mux), `RequireLogin`,
 `RequireRecentAuth` on a stub `/settings/email`, POST `/login`, `/logout`,
-and `/reauth`, and GET `/sessions` from:
+and `/reauth`, GET `/sessions`, and optional Google/Microsoft OAuth from:
 
 - `LITEFRAME_ISSUER`
 - `LITEFRAME_ACTIVE_KID`
 - `LITEFRAME_SESSION_KEYS` — JSON object of key ID to standard-base64 secret
+- `LITEFRAME_PUBLIC_BASE` — public origin used as the OAuth redirect base (falls back to `LITEFRAME_ISSUER`)
+- `LITEFRAME_GOOGLE_CLIENT_ID` / `LITEFRAME_GOOGLE_CLIENT_SECRET`
+- `LITEFRAME_MICROSOFT_CLIENT_ID` / `LITEFRAME_MICROSOFT_CLIENT_SECRET` / `LITEFRAME_MICROSOFT_TENANT_ID`
+
+OAuth client secrets come from the runtime environment only. This is a
+public repository: do not commit those values or `.env` files.
+
+Start provider sign-in with a plain link, not a form:
+
+```html
+<a href="/oauth/google/start" hx-boost="false">Continue with Google</a>
+```
+
+`hx-boost="false"` is required because CSP `form-action` (issue #9) blocks
+form redirects to the identity provider. Microsoft app registrations must
+enable the `auth_time` optional ID token claim; if `auth_time` is missing
+on provider reauth, liteframe does not treat the sign-in as recent
+(`MissingAuthTimeMessage`). Tenant IDs must be a specific directory GUID,
+never `common`, `organizations`, or `consumers`.
+
+Identities are looked up by exact `(iss, sub)` only. Hosts persist that
+pair (unique) and implement `IdentityLookup`. Anonymous OAuth does not
+create users.
 
 `MemoryStore` and `MemoryLimiter` are for tests and single-process
 development only. They are not cross-process atomic. Do not commit key

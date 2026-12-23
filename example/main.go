@@ -1,6 +1,6 @@
 // Command example wires TokenService, MemoryStore, Protect, RequireLogin,
-// RequireRecentAuth, ReauthHandler, and login/logout handlers from the
-// host environment.
+// RequireRecentAuth, ReauthHandler, login/logout, and optional Google and
+// Microsoft OAuth handlers from the host environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -8,6 +8,20 @@
 //	LITEFRAME_ACTIVE_KID     key id used to sign new tokens
 //	LITEFRAME_SESSION_KEYS   JSON object of kid → standard-base64 secret
 //	                         (generate with: openssl rand -base64 32)
+//
+// Optional OAuth (omit to leave provider sign-in unconfigured):
+//
+//	LITEFRAME_PUBLIC_BASE              public origin for OAuth redirect URIs
+//	LITEFRAME_GOOGLE_CLIENT_ID
+//	LITEFRAME_GOOGLE_CLIENT_SECRET
+//	LITEFRAME_MICROSOFT_CLIENT_ID
+//	LITEFRAME_MICROSOFT_CLIENT_SECRET
+//	LITEFRAME_MICROSOFT_TENANT_ID      a specific tenant GUID, never common
+//
+// Host login pages must start OAuth with an <a href> and hx-boost="false".
+// Do not use a form POST: CSP form-action (issue #9) blocks redirects to
+// the provider. Microsoft app registrations must add auth_time as an
+// optional ID token claim; missing auth_time cannot satisfy reauth.
 //
 // MemoryStore is for tests and single-process development only. It cannot
 // provide atomicity across processes; use a Postgres or Redis Store in
@@ -21,7 +35,7 @@
 // stays empty unless the host lists extra origins explicitly.
 //
 // This example does not ship a login HTML page or user table. Hosts render
-// /login and implement PasswordVerifier.
+// /login and implement PasswordVerifier and IdentityLookup persistence.
 package main
 
 import (
@@ -91,6 +105,10 @@ func main() {
 		}
 	})))
 
+	if err := registerOAuth(mux, authn); err != nil {
+		log.Fatal(err)
+	}
+
 	handler, err := auth.Protect(mux, cfg.OriginConfig())
 	if err != nil {
 		log.Fatal(err)
@@ -109,6 +127,55 @@ type exampleVerifier struct{}
 func (exampleVerifier) Verify(ctx context.Context, email, password string) (string, string, error) {
 	auth.DummyCompare(password)
 	return "", "", auth.ErrInvalidCredentials
+}
+
+func registerOAuth(mux *http.ServeMux, authn *auth.Authenticator) error {
+	providers := map[string]auth.ProviderConfig{}
+	if id := os.Getenv("LITEFRAME_GOOGLE_CLIENT_ID"); id != "" {
+		secret := os.Getenv("LITEFRAME_GOOGLE_CLIENT_SECRET")
+		if secret == "" {
+			return errors.New("auth: LITEFRAME_GOOGLE_CLIENT_SECRET is required when LITEFRAME_GOOGLE_CLIENT_ID is set")
+		}
+		providers["google"] = auth.ProviderConfig{ClientID: id, ClientSecret: secret}
+	}
+	if id := os.Getenv("LITEFRAME_MICROSOFT_CLIENT_ID"); id != "" {
+		secret := os.Getenv("LITEFRAME_MICROSOFT_CLIENT_SECRET")
+		tenant := os.Getenv("LITEFRAME_MICROSOFT_TENANT_ID")
+		if secret == "" {
+			return errors.New("auth: LITEFRAME_MICROSOFT_CLIENT_SECRET is required when LITEFRAME_MICROSOFT_CLIENT_ID is set")
+		}
+		if tenant == "" {
+			return errors.New("auth: LITEFRAME_MICROSOFT_TENANT_ID is required when LITEFRAME_MICROSOFT_CLIENT_ID is set")
+		}
+		providers["microsoft"] = auth.ProviderConfig{
+			ClientID:     id,
+			ClientSecret: secret,
+			TenantID:     tenant,
+		}
+	}
+	if len(providers) == 0 {
+		return nil
+	}
+	publicBase := os.Getenv("LITEFRAME_PUBLIC_BASE")
+	if publicBase == "" {
+		publicBase = os.Getenv("LITEFRAME_ISSUER")
+	}
+	oauth, err := auth.NewOAuth(context.Background(), authn, auth.OAuthConfig{
+		PublicBase: publicBase,
+		Providers:  providers,
+		// MemoryIdentity, MemoryInvitationStore, and MemoryFlowStore are
+		// in-process only. Production hosts persist (iss, sub) with a
+		// unique constraint and share unfinished flows across processes.
+		Identity:    auth.NewMemoryIdentity(),
+		Invitations: auth.NewMemoryInvitationStore(nil),
+	})
+	if err != nil {
+		return err
+	}
+	mux.Handle("GET /oauth/{provider}/start", oauth.StartHandler())
+	mux.Handle("GET /oauth/{provider}/callback", oauth.CallbackHandler())
+	mux.Handle("POST /oauth/link", authn.RequireLogin(authn.RequireRecentAuth(0, oauth.LinkHandler())))
+	return nil
 }
 
 func parseSessionKeys(raw string) (map[string]string, error) {

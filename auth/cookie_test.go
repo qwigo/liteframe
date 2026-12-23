@@ -19,6 +19,43 @@ func TestSetSessionCookieStrictAttributes(t *testing.T) {
 	assertHostSessionCookie(t, rec, token, http.SameSiteStrictMode, true)
 }
 
+func TestSetOAuthTxCookieAttributes(t *testing.T) {
+	rec := httptest.NewRecorder()
+	SetOAuthTxCookie(rec, "flow-id-value")
+	if OAuthTxCookieName != "__Host-oauth-tx" {
+		t.Fatalf("OAuthTxCookieName = %q, want __Host-oauth-tx", OAuthTxCookieName)
+	}
+	c := parseSingleSetCookie(t, rec)
+	if c.Name != OAuthTxCookieName {
+		t.Fatalf("Name = %q, want %q", c.Name, OAuthTxCookieName)
+	}
+	if c.Value != "flow-id-value" {
+		t.Fatalf("Value = %q", c.Value)
+	}
+	if c.Path != "/" {
+		t.Fatalf("Path = %q, want /", c.Path)
+	}
+	if c.Domain != "" {
+		t.Fatalf("Domain = %q, want empty", c.Domain)
+	}
+	if !c.HttpOnly {
+		t.Fatal("HttpOnly = false, want true")
+	}
+	if !c.Secure {
+		t.Fatal("Secure = false, want true")
+	}
+	if c.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("SameSite = %v, want Lax", c.SameSite)
+	}
+	if c.MaxAge != oauthTxMaxAge {
+		t.Fatalf("MaxAge = %d, want %d", c.MaxAge, oauthTxMaxAge)
+	}
+	raw := rawSetCookie(t, rec)
+	if strings.Contains(strings.ToLower(raw), "domain=") {
+		t.Fatalf("raw Set-Cookie has Domain=: %s", raw)
+	}
+}
+
 func TestSetSessionCookieLaxAttributes(t *testing.T) {
 	const token = "oauth.jwt.token"
 	rec := httptest.NewRecorder()

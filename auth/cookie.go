@@ -24,8 +24,12 @@ func ClearSessionCookie(w http.ResponseWriter) {
 }
 
 func hostSessionCookie(value string, sameSite http.SameSite, maxAge int, expires time.Time) *http.Cookie {
+	return hostCookie(SessionCookieName, value, sameSite, maxAge, expires)
+}
+
+func hostCookie(name, value string, sameSite http.SameSite, maxAge int, expires time.Time) *http.Cookie {
 	return &http.Cookie{
-		Name:     SessionCookieName,
+		Name:     name,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
@@ -40,7 +44,35 @@ func hostSessionCookie(value string, sameSite http.SameSite, maxAge int, expires
 // the cookie is missing or more than one cookie has that name (treated as
 // unauthenticated, not as a store failure).
 func ReadSessionCookie(r *http.Request) (value string, ok bool) {
-	cookies := r.CookiesNamed(SessionCookieName)
+	return readHostCookie(r, SessionCookieName)
+}
+
+// OAuthTxCookieName holds the one-time OAuth flow ID. The cookie value is
+// the plaintext ID; the server stores the flow under SHA-256 of that ID.
+const OAuthTxCookieName = "__Host-oauth-tx"
+
+// oauthTxMaxAge is 10 minutes, matching the stored flow lifetime.
+const oauthTxMaxAge = 600
+
+// SetOAuthTxCookie writes OAuthTxCookieName with HttpOnly, Secure, Path=/,
+// SameSite=Lax, and Max-Age 600. The value is the random flow ID only.
+func SetOAuthTxCookie(w http.ResponseWriter, value string) {
+	http.SetCookie(w, hostCookie(OAuthTxCookieName, value, http.SameSiteLaxMode, oauthTxMaxAge, time.Time{}))
+}
+
+// ClearOAuthTxCookie expires OAuthTxCookieName so the browser deletes it.
+func ClearOAuthTxCookie(w http.ResponseWriter) {
+	http.SetCookie(w, hostCookie(OAuthTxCookieName, "", http.SameSiteLaxMode, -1, time.Unix(0, 0)))
+}
+
+// ReadOAuthTxCookie returns the OAuthTxCookieName value. ok is false when
+// the cookie is missing or more than one cookie has that name.
+func ReadOAuthTxCookie(r *http.Request) (value string, ok bool) {
+	return readHostCookie(r, OAuthTxCookieName)
+}
+
+func readHostCookie(r *http.Request, name string) (string, bool) {
+	cookies := r.CookiesNamed(name)
 	if len(cookies) != 1 {
 		return "", false
 	}
