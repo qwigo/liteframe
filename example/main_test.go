@@ -40,6 +40,8 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"Protect",
 		"OriginConfig",
 		"RequireLogin",
+		"RequireRecentAuth",
+		"ReauthHandler",
 		"LoginHandler",
 		"LogoutHandler",
 		"ClaimsFromContext",

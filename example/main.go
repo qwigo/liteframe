@@ -1,5 +1,6 @@
 // Command example wires TokenService, MemoryStore, Protect, RequireLogin,
-// and login/logout handlers from the host environment.
+// RequireRecentAuth, ReauthHandler, and login/logout handlers from the
+// host environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -64,6 +65,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("POST /login", authn.LoginHandler())
 	mux.Handle("POST /logout", authn.LogoutHandler())
+	mux.Handle("POST /reauth", authn.ReauthHandler())
 	mux.Handle("GET /secret", authn.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, ok := auth.ClaimsFromContext(r.Context())
 		if !ok {
@@ -72,6 +74,11 @@ func main() {
 		}
 		fmt.Fprint(w, claims.AccountID)
 	})))
+	// Hosts wrap sensitive actions with RequireRecentAuth. liteframe has
+	// no billing routes; this stub stands in for a settings change.
+	mux.Handle("POST /settings/email", authn.RequireLogin(authn.RequireRecentAuth(0, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))))
 
 	handler, err := auth.Protect(mux, cfg.OriginConfig())
 	if err != nil {

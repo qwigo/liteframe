@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
@@ -38,4 +39,79 @@ func (a *Authenticator) RequireRecentAuth(maxAge time.Duration, next http.Handle
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// ReauthHandler returns a POST-only handler that re-checks the password
+// for the session's user only. A matching password revokes the current
+// session, creates a new one (refreshing last full sign-in), and 303s to
+// SafeNext. Another user's correct password does not satisfy reauth.
+func (a *Authenticator) ReauthHandler() http.Handler {
+	return http.HandlerFunc(a.serveReauth)
+}
+
+func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
+	setAuthCacheHeaders(w)
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	claims, sess, _, carried, err := a.authenticate(r)
+	if err != nil {
+		if errors.Is(err, ErrNoSession) || errors.Is(err, ErrInvalidToken) {
+			writeUnauthenticated(w, r, carried)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		writeInvalidCredentials(w)
+		return
+	}
+	email := normalizeEmail(r.FormValue("email"))
+	password := r.FormValue("password")
+	next := r.FormValue("next")
+
+	acctKey := "acct:" + email
+	ip := clientIP(r.RemoteAddr, r.Header.Get("X-Forwarded-For"), a.TrustedProxies)
+	ipk := "ip:" + ipKey(ip)
+
+	if retry, ok := a.allowKey(acctKey, AccountFailureLimit); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
+	if retry, ok := a.allowKey(ipk, IPFailureLimit); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
+
+	accountID, userID, err := a.verifyPassword(r.Context(), email, password)
+	if err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			a.recordKey(acctKey, AccountFailureLimit)
+			a.recordKey(ipk, IPFailureLimit)
+			writeInvalidCredentials(w)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if accountID != claims.AccountID || userID != claims.UserID ||
+		accountID != sess.AccountID || userID != sess.UserID {
+		a.recordKey(acctKey, AccountFailureLimit)
+		a.recordKey(ipk, IPFailureLimit)
+		writeInvalidCredentials(w)
+		return
+	}
+
+	if err := a.CompleteLogin(w, r, accountID, userID, next, http.SameSiteStrictMode); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
 }
