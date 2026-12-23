@@ -1,4 +1,5 @@
-// Command example wires TokenService and MemoryStore from the host environment.
+// Command example wires TokenService, MemoryStore, and Protect from the host
+// environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -11,12 +12,17 @@
 // provide atomicity across processes; use a Postgres or Redis Store in
 // production. Missing or invalid settings are fatal: the process must not
 // start with a half-configured service.
+//
+// Protect wraps the whole application, including /login and /logout. Set
+// Config.EnableHSTS in production (COP depends on HTTPS). TrustedOrigins
+// stays empty unless the host lists extra origins explicitly.
 package main
 
 import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"os"
 
 	"github.com/qwigo/liteframe/auth"
@@ -27,11 +33,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	svc, err := auth.NewTokenService(auth.Config{
+	cfg := auth.Config{
 		Issuer:    os.Getenv("LITEFRAME_ISSUER"),
 		Keys:      keys,
 		ActiveKID: os.Getenv("LITEFRAME_ACTIVE_KID"),
-	})
+	}
+	svc, err := auth.NewTokenService(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -39,7 +46,13 @@ func main() {
 	// MemoryStore is for tests and single-process development only.
 	store := auth.NewMemoryStore(nil, 0, 0, nil)
 
-	_, _ = svc, store
+	mux := http.NewServeMux()
+	handler, err := auth.Protect(mux, cfg.OriginConfig())
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	_, _, _ = svc, store, handler
 }
 
 func parseSessionKeys(raw string) (map[string]string, error) {

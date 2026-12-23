@@ -37,6 +37,8 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"LITEFRAME_SESSION_KEYS",
 		"MemoryStore",
 		"single-process",
+		"Protect",
+		"OriginConfig",
 	} {
 		if !strings.Contains(src, name) {
 			t.Fatalf("example source missing %q", name)

@@ -28,7 +28,8 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 
 ## Example wiring
 
-`example/main.go` constructs `TokenService` and an in-memory session store from:
+`example/main.go` constructs `TokenService`, an in-memory session store, and
+`Protect` (cross-origin protection around the whole mux) from:
 
 - `LITEFRAME_ISSUER`
 - `LITEFRAME_ACTIVE_KID`
@@ -36,3 +37,8 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 
 `MemoryStore` is for tests and single-process development only. It is not
 cross-process atomic. Do not commit key values.
+
+The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
+no `Domain`). Wrap the application with `auth.Protect`; enable HSTS in
+production via `Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
+`AddInsecureBypassPattern`.
