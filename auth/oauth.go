@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	ProviderGoogle     = "google"
-	ProviderMicrosoft  = "microsoft"
-	googleIssuerURL    = "https://accounts.google.com"
+	ProviderGoogle       = "google"
+	ProviderMicrosoft    = "microsoft"
+	googleIssuerURL      = "https://accounts.google.com"
 	googleAuthTimeClaims = `{"id_token":{"auth_time":{"essential":true}}}`
 )
 
@@ -126,7 +126,7 @@ func NewOAuth(ctx context.Context, a *Authenticator, cfg OAuthConfig) (*OAuth, e
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	discCtx := oidc.ClientContext(ctx, client)
 
@@ -139,7 +139,7 @@ func NewOAuth(ctx context.Context, a *Authenticator, cfg OAuthConfig) (*OAuth, e
 		if strings.TrimSpace(pc.ClientID) == "" {
 			return nil, fmt.Errorf("auth: provider %q is missing client id", name)
 		}
-		kind := providerKind(name)
+		kind := providerKind(name, pc)
 		issuer, err := resolveIssuer(kind, pc)
 		if err != nil {
 			return nil, err
@@ -172,13 +172,15 @@ func NewOAuth(ctx context.Context, a *Authenticator, cfg OAuthConfig) (*OAuth, e
 	}, nil
 }
 
-func providerKind(name string) string {
-	switch strings.ToLower(name) {
-	case ProviderMicrosoft:
+func providerKind(name string, pc ProviderConfig) string {
+	if strings.TrimSpace(pc.TenantID) != "" {
 		return ProviderMicrosoft
-	default:
-		return ProviderGoogle
 	}
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == ProviderMicrosoft || strings.HasPrefix(n, ProviderMicrosoft) {
+		return ProviderMicrosoft
+	}
+	return ProviderGoogle
 }
 
 func resolveIssuer(kind string, pc ProviderConfig) (string, error) {
@@ -230,11 +232,11 @@ func (o *OAuth) oauth2Config(p *oauthProvider) *oauth2.Config {
 }
 
 type pendingLink struct {
-	Iss, Sub     string
-	AccountID    string
-	UserID       string
-	SessionID    string
-	ExpiresAt    time.Time
+	Iss, Sub  string
+	AccountID string
+	UserID    string
+	SessionID string
+	ExpiresAt time.Time
 }
 
 type pendingLinkStore struct {
@@ -275,19 +277,6 @@ func (o *OAuth) serveStart(w http.ResponseWriter, r *http.Request) {
 			ip = parsed.String()
 		}
 	}
-	n, err := o.flows.CountUnfinished(r.Context(), ip)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if n >= o.maxFlows {
-		if o.auth != nil {
-			o.auth.logSecurity(r, EventRateLimited, "", "")
-		}
-		writeRateLimited(w, OAuthFlowTTL)
-		return
-	}
-
 	plainID := rand.Text()
 	state := rand.Text()
 	nonce := rand.Text()
@@ -303,8 +292,16 @@ func (o *OAuth) serveStart(w http.ResponseWriter, r *http.Request) {
 		Reauth:     truthyHX(r.URL.Query().Get("reauth")),
 		Invitation: strings.TrimSpace(r.URL.Query().Get("invitation")),
 	}
-	if err := o.flows.Save(r.Context(), plainID, flow); err != nil {
+	accepted, err := saveFlowUnderLimit(r.Context(), o.flows, plainID, flow, o.maxFlows)
+	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if !accepted {
+		if o.auth != nil {
+			o.auth.logSecurity(r, EventRateLimited, "", "")
+		}
+		writeRateLimited(w, OAuthFlowTTL)
 		return
 	}
 

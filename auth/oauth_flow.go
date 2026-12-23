@@ -115,3 +115,50 @@ func (s *MemoryFlowStore) expired(flow Flow) bool {
 	}
 	return !s.clock.Now().Before(flow.ExpiresAt)
 }
+
+type flowLimitSaver interface {
+	SaveUnderLimit(ctx context.Context, plainID string, flow Flow, limit int) (accepted bool, err error)
+}
+
+// SaveUnderLimit stores flow if clientIP has fewer than limit unfinished
+// flows. The count and insert run under one lock.
+func (s *MemoryFlowStore) SaveUnderLimit(ctx context.Context, plainID string, flow Flow, limit int) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	key := sha256.Sum256([]byte(plainID))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for k, existing := range s.flows {
+		if s.expired(existing) {
+			delete(s.flows, k)
+			continue
+		}
+		if existing.ClientIP == flow.ClientIP {
+			n++
+		}
+	}
+	if limit > 0 && n >= limit {
+		return false, nil
+	}
+	s.flows[key] = flow
+	return true, nil
+}
+
+func saveFlowUnderLimit(ctx context.Context, store FlowStore, plainID string, flow Flow, limit int) (bool, error) {
+	if saver, ok := store.(flowLimitSaver); ok {
+		return saver.SaveUnderLimit(ctx, plainID, flow, limit)
+	}
+	n, err := store.CountUnfinished(ctx, flow.ClientIP)
+	if err != nil {
+		return false, err
+	}
+	if limit > 0 && n >= limit {
+		return false, nil
+	}
+	if err := store.Save(ctx, plainID, flow); err != nil {
+		return false, err
+	}
+	return true, nil
+}

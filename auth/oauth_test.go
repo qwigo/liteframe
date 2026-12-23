@@ -2,13 +2,17 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -521,6 +525,68 @@ func TestOAuthInvitationReuseFails(t *testing.T) {
 	_, _, err = e.ids.Find(context.Background(), e.fake.Issuer(), "invited-sub-reuse")
 	if !errors.Is(err, ErrIdentityNotLinked) {
 		t.Fatal("reused invitation must not link a second identity")
+	}
+}
+
+func TestMemoryFlowStoreSaveUnderLimitConcurrent(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	s := NewMemoryFlowStore(clock)
+	const workers = 40
+	const limit = 10
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			ok, err := s.SaveUnderLimit(context.Background(), rand.Text(), Flow{
+				ClientIP:  "192.0.2.1",
+				ExpiresAt: clock.Now().Add(OAuthFlowTTL),
+			}, limit)
+			if err != nil {
+				t.Errorf("SaveUnderLimit: %v", err)
+				return
+			}
+			if ok {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := accepted.Load(); got != limit {
+		t.Fatalf("accepted = %d, want %d", got, limit)
+	}
+}
+
+func TestProviderKindTreatsNamedTenantsAsMicrosoft(t *testing.T) {
+	if got := providerKind("microsoft-contoso", ProviderConfig{}); got != ProviderMicrosoft {
+		t.Fatalf("name microsoft-contoso kind = %q", got)
+	}
+	if got := providerKind("google", ProviderConfig{TenantID: "11111111-1111-1111-1111-111111111111"}); got != ProviderMicrosoft {
+		t.Fatalf("TenantID set kind = %q", got)
+	}
+	if got := providerKind("google", ProviderConfig{}); got != ProviderGoogle {
+		t.Fatalf("google kind = %q", got)
+	}
+}
+
+func TestOAuthSourceHasNoSkipOrInsecureFlags(t *testing.T) {
+	data, err := os.ReadFile("oauth.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, bad := range []string{
+		"SkipClientIDCheck",
+		"SkipExpiryCheck",
+		"SkipIssuerCheck",
+		"InsecureSkipSignatureCheck",
+		"InsecureIssuerURLContext",
+	} {
+		if strings.Contains(src, bad) {
+			t.Errorf("oauth.go contains %s", bad)
+		}
 	}
 }
 
