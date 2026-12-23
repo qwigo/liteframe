@@ -2,12 +2,18 @@ package auth
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func testAuthDBSC(t *testing.T, clock *FakeClock) (*Authenticator, *MemoryStore) {
@@ -239,4 +245,161 @@ func TestSessionTokenRejectedAsBound(t *testing.T) {
 	if got != nil {
 		t.Fatal("Validate returned claims on typ mismatch")
 	}
+}
+
+func TestRegisterProofVerifies(t *testing.T) {
+	priv := mustP256(t)
+	proof := signDBSCProof(t, priv, "challenge-1", true, jwt.SigningMethodES256, "dbsc+jwt")
+	pub, jti, err := parseDBSCProof(proof, dbscProofRegister, nil)
+	if err != nil {
+		t.Fatalf("parseDBSCProof() error = %v", err)
+	}
+	if jti != "challenge-1" {
+		t.Fatalf("jti = %q, want challenge-1", jti)
+	}
+	want, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(pub) != string(want) {
+		t.Fatal("parsed public key does not match signer")
+	}
+	quoted := `"` + proof + `"`
+	pub2, jti2, err := parseDBSCProof(quoted, dbscProofRegister, nil)
+	if err != nil {
+		t.Fatalf("quoted parseDBSCProof() error = %v", err)
+	}
+	if jti2 != jti || string(pub2) != string(pub) {
+		t.Fatal("quoted proof parsed differently")
+	}
+}
+
+func TestRefreshProofWithJWKFails(t *testing.T) {
+	priv := mustP256(t)
+	stored, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := signDBSCProof(t, priv, "challenge-1", true, jwt.SigningMethodES256, "dbsc+jwt")
+	pub, jti, err := parseDBSCProof(proof, dbscProofRefresh, stored)
+	if err == nil {
+		t.Fatal("refresh proof with jwk succeeded, want failure")
+	}
+	if pub != nil || jti != "" {
+		t.Fatal("error must return nil key and empty jti")
+	}
+}
+
+func TestProofTooLongFails(t *testing.T) {
+	raw := strings.Repeat("a", 4097)
+	pub, jti, err := parseDBSCProof(raw, dbscProofRegister, nil)
+	if err == nil {
+		t.Fatal("4097-byte proof succeeded, want failure")
+	}
+	if pub != nil || jti != "" {
+		t.Fatal("error must return nil key and empty jti")
+	}
+}
+
+func TestProofRejectsHS256AndWrongTyp(t *testing.T) {
+	priv := mustP256(t)
+	stored, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"jti": "c"})
+	hs.Header["typ"] = dbscProofTyp
+	hs.Header["jwk"] = p256JWK(t, priv)
+	hsTok, err := hs.SignedString([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, jti, err := parseDBSCProof(hsTok, dbscProofRegister, nil)
+	if err == nil || pub != nil || jti != "" {
+		t.Fatal("HS256 proof must fail with nil key")
+	}
+
+	wrongTyp := signDBSCProof(t, priv, "c", true, jwt.SigningMethodES256, "JWT")
+	pub, jti, err = parseDBSCProof(wrongTyp, dbscProofRegister, nil)
+	if err == nil || pub != nil || jti != "" {
+		t.Fatal("wrong typ must fail with nil key")
+	}
+
+	refreshOK := signDBSCProof(t, priv, "c", false, jwt.SigningMethodES256, "dbsc+jwt")
+	pub, jti, err = parseDBSCProof(refreshOK, dbscProofRefresh, stored)
+	if err != nil {
+		t.Fatalf("refresh without jwk error = %v", err)
+	}
+	if jti != "c" {
+		t.Fatalf("jti = %q, want c", jti)
+	}
+	if pub != nil {
+		t.Fatal("refresh path must not return a key")
+	}
+}
+
+func FuzzProof(f *testing.F) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		f.Fatal(err)
+	}
+	valid := signDBSCProof(f, priv, "cv", true, jwt.SigningMethodES256, "dbsc+jwt")
+	f.Add("")
+	f.Add("a.b.c")
+	f.Add(strings.Repeat("a", 4097))
+	f.Add(valid)
+	f.Add(`"` + valid + `"`)
+	f.Fuzz(func(t *testing.T, in string) {
+		pub, jti, err := parseDBSCProof(in, dbscProofRegister, nil)
+		if err != nil && (pub != nil || jti != "") {
+			t.Fatal("err must return nil key and empty jti")
+		}
+		if err == nil && (len(pub) == 0 || jti == "") {
+			t.Fatal("success must return a key and jti")
+		}
+		pub, jti, err = parseDBSCProof(in, dbscProofRefresh, pub)
+		if err != nil && (pub != nil || jti != "") {
+			t.Fatal("refresh err must return nil key and empty jti")
+		}
+	})
+}
+
+func mustP256(t testing.TB) *ecdsa.PrivateKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+func p256JWK(t testing.TB, priv *ecdsa.PrivateKey) map[string]any {
+	t.Helper()
+	raw, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 65 || raw[0] != 0x04 {
+		t.Fatalf("uncompressed public key length = %d", len(raw))
+	}
+	return map[string]any{
+		"kty": "EC",
+		"crv": "P-256",
+		"x":   base64.RawURLEncoding.EncodeToString(raw[1:33]),
+		"y":   base64.RawURLEncoding.EncodeToString(raw[33:65]),
+	}
+}
+
+func signDBSCProof(t testing.TB, priv *ecdsa.PrivateKey, jti string, includeJWK bool, method jwt.SigningMethod, typ string) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(method, jwt.MapClaims{"jti": jti})
+	tok.Header["typ"] = typ
+	if includeJWK {
+		tok.Header["jwk"] = p256JWK(t, priv)
+	}
+	s, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
