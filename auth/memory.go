@@ -20,6 +20,7 @@ type MemoryStore struct {
 	idle     time.Duration
 	absolute time.Duration
 	status   PrincipalStatus
+	failNext error
 	sessions map[[32]byte]*Session
 }
 
@@ -42,6 +43,21 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 		status:   status,
 		sessions: make(map[[32]byte]*Session),
 	}
+}
+
+// FailNext makes the next Create, Check, Revoke, RevokeAllForUser, or
+// ListForUser call return err. Used by middleware tests to prove fail-closed
+// 503 handling. A nil err clears a pending failure.
+func (s *MemoryStore) FailNext(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failNext = err
+}
+
+func (s *MemoryStore) consumeFailLocked() error {
+	err := s.failNext
+	s.failNext = nil
+	return err
 }
 
 // Create stores a new session keyed by SHA-256 of a crypto/rand.Text ID.
@@ -70,6 +86,9 @@ func (s *MemoryStore) Create(ctx context.Context, in CreateSession) (string, *Se
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return "", nil, err
+	}
 	s.sessions[rec.IDHash] = rec
 	return plain, cloneSession(rec), nil
 }
@@ -84,6 +103,9 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return nil, err
+	}
 	rec, ok := s.sessions[hashSessionID(plainSessionID)]
 	if !ok {
 		return nil, ErrNoSession
@@ -121,6 +143,9 @@ func (s *MemoryStore) Revoke(ctx context.Context, plainSessionID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
 	delete(s.sessions, hashSessionID(plainSessionID))
 	return nil
 }
@@ -135,6 +160,9 @@ func (s *MemoryStore) RevokeAllForUser(ctx context.Context, accountID, userID st
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
 	for h, rec := range s.sessions {
 		if rec.AccountID == accountID && rec.UserID == userID {
 			delete(s.sessions, h)
@@ -152,6 +180,9 @@ func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return nil, err
+	}
 	var out []SessionInfo
 	for _, rec := range s.sessions {
 		if rec.AccountID != accountID || rec.UserID != userID {
