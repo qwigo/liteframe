@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -114,5 +115,135 @@ func TestSignArbitraryHelperAcceptedWhenCorrect(t *testing.T) {
 	if got == nil || got.AccountID != "acct_1" || got.UserID != "user_1" ||
 		got.SessionID != "sess_1" || got.RotationID != "rid_1" {
 		t.Fatalf("Validate() claims = %+v, want test IDs", got)
+	}
+}
+
+func mustTwoKeyService(t *testing.T, clock Clock) *TokenService {
+	t.Helper()
+	cfg := validConfig(t)
+	cfg.Clock = clock
+	cfg.Keys["k2"] = highVarietyKey(t)
+	svc, err := NewTokenService(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+func assertInvalidToken(t *testing.T, claims *Claims, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("err = %v, want ErrInvalidToken", err)
+	}
+	if claims != nil {
+		t.Fatalf("claims = %+v, want nil", claims)
+	}
+}
+
+func tweakSignatureSameBytes(t *testing.T, token string) string {
+	t.Helper()
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[2] == "" {
+		t.Fatalf("need a signed token, got %q", token)
+	}
+	sig := parts[2]
+	last := sig[len(sig)-1]
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	idx := strings.IndexByte(alphabet, last)
+	if idx < 0 {
+		t.Fatalf("last signature character %q is not base64url", last)
+	}
+	alt := alphabet[idx^1]
+	tweaked := sig[:len(sig)-1] + string(alt)
+	orig, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, err := base64.RawURLEncoding.DecodeString(tweaked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(orig) != string(same) {
+		t.Fatalf("tweak did not preserve decoded signature bytes")
+	}
+	return parts[0] + "." + parts[1] + "." + tweaked
+}
+
+func TestValidateRejects(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	svc := mustTwoKeyService(t, clock)
+	key := svc.keys[svc.activeKID]
+	otherKey := svc.keys["k2"]
+	now := t0.Unix()
+	hdr := standardHeader(sessionTyp, svc.activeKID)
+	good := signArbitrary(t, key, hdr, standardClaims(now, nil))
+
+	altered := func() string {
+		parts := strings.Split(good, ".")
+		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		payload["sub"] = "user_2"
+		rewritten, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts[1] = base64.RawURLEncoding.EncodeToString(rewritten)
+		return strings.Join(parts, ".")
+	}()
+
+	lf := func() string {
+		parts := strings.Split(good, ".")
+		h := parts[0]
+		return h[:1] + "\n" + h[1:] + "." + parts[1] + "." + parts[2]
+	}()
+
+	cases := []struct {
+		name  string
+		token string
+		typ   string
+	}{
+		{name: "expired", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"iat": now - 3600, "exp": now - 60})), typ: sessionTyp},
+		{name: "wrong key", token: signArbitrary(t, otherKey, hdr, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "altered payload", token: altered, typ: sessionTyp},
+		{name: "wrong issuer", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"iss": "https://other.example"})), typ: sessionTyp},
+		{name: "iat more than 30s in the future", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"iat": now + 31})), typ: sessionTyp},
+		{name: "missing exp", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"exp": nil})), typ: sessionTyp},
+		{name: "missing iat", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"iat": nil})), typ: sessionTyp},
+		{name: "empty aud", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"aud": ""})), typ: sessionTyp},
+		{name: "empty sub", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"sub": ""})), typ: sessionTyp},
+		{name: "empty sid", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"sid": ""})), typ: sessionTyp},
+		{name: "empty rid", token: signArbitrary(t, key, hdr, standardClaims(now, map[string]any{"rid": ""})), typ: sessionTyp},
+		{name: "HS512 with correct key", token: signArbitrary(t, key, map[string]any{"alg": "HS512", "typ": sessionTyp, "kid": svc.activeKID}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "alg none", token: signArbitrary(t, key, map[string]any{"alg": "none", "typ": sessionTyp, "kid": svc.activeKID}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "typ missing", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "kid": svc.activeKID}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "typ JWT", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": "JWT", "kid": svc.activeKID}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "typ session-bound+jwt", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": boundTyp, "kid": svc.activeKID}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "typ session+jwt expected bound", token: good, typ: boundTyp},
+		{name: "crit header", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp, "kid": svc.activeKID, "crit": []string{"exp"}}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "kid missing", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "kid unknown", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp, "kid": "unknown"}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "kid numeric", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp, "kid": 1}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "kid path", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp, "kid": "../../dev/null"}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "kid other valid key", token: signArbitrary(t, key, map[string]any{"alg": "HS256", "typ": sessionTyp, "kid": "k2"}, standardClaims(now, nil)), typ: sessionTyp},
+		{name: "signature last character same-bytes tweak", token: tweakSignatureSameBytes(t, good), typ: sessionTyp},
+		{name: "line feed inside a segment", token: lf, typ: sessionTyp},
+		{name: "4097 bytes", token: strings.Repeat("a", 4097), typ: sessionTyp},
+		{name: "4000 dots", token: strings.Repeat(".", 4000), typ: sessionTyp},
+		{name: "empty string", token: "", typ: sessionTyp},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			claims, err := svc.Validate(tc.token, tc.typ)
+			assertInvalidToken(t, claims, err)
+		})
 	}
 }
