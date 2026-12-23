@@ -13,9 +13,9 @@ const (
 	// as SessionCookieName, plus Max-Age 600 (10 minutes).
 	BoundCookieName = "__Host-session-bound"
 
-	boundCookieMaxAge   = 600
-	boundTokenLifetime  = 10 * time.Minute
-	boundGracePeriod    = 30 * time.Second
+	boundCookieMaxAge  = 600
+	boundTokenLifetime = 10 * time.Minute
+	boundGracePeriod   = 30 * time.Second
 )
 
 // SetSessionCookie writes the session JWT as SessionCookieName.
@@ -98,4 +98,11 @@ func SetBoundCookie(w http.ResponseWriter, value string) {
 // the cookie is missing or more than one cookie has that name.
 func ReadBoundCookie(r *http.Request) (value string, ok bool) {
 	return readHostCookie(r, BoundCookieName)
+}
+
+// ClearBoundCookie expires BoundCookieName so the browser deletes it.
+// Attributes match SetBoundCookie with an empty value, Expires at Unix 0,
+// and MaxAge -1.
+func ClearBoundCookie(w http.ResponseWriter) {
+	http.SetCookie(w, hostCookie(BoundCookieName, "", http.SameSiteStrictMode, -1, time.Unix(0, 0)))
 }

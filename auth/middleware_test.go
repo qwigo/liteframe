@@ -321,9 +321,20 @@ func TestRequireLoginGarbageCookieClears(t *testing.T) {
 	if rec.Header().Get("Set-Cookie") == "" {
 		t.Fatal("Set-Cookie missing, want clear")
 	}
-	c := rec.Result().Cookies()
-	if len(c) != 1 || c[0].Name != SessionCookieName || c[0].MaxAge >= 0 {
-		t.Fatalf("clear cookie = %+v", c)
+	var clearedSession, clearedBound bool
+	for _, c := range rec.Result().Cookies() {
+		if c.MaxAge >= 0 {
+			t.Fatalf("unexpected live cookie %+v", c)
+		}
+		switch c.Name {
+		case SessionCookieName:
+			clearedSession = true
+		case BoundCookieName:
+			clearedBound = true
+		}
+	}
+	if !clearedSession || !clearedBound {
+		t.Fatalf("clear cookies = %v, want session and bound expired", rec.Result().Header["Set-Cookie"])
 	}
 }
 

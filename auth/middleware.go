@@ -176,6 +176,7 @@ func writeReauthRequired(w http.ResponseWriter, r *http.Request) {
 func writeAuthChallenge(w http.ResponseWriter, r *http.Request, path string, clearCookie bool) {
 	if clearCookie {
 		ClearSessionCookie(w)
+		ClearBoundCookie(w)
 	}
 	setAuthCacheHeaders(w)
 

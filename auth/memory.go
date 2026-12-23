@@ -313,8 +313,8 @@ func (s *MemoryStore) lookupLiveLocked(plainSessionID, accountID, userID string)
 }
 
 const (
-	challengeTTL   = 5 * time.Minute
-	maxChallenges  = 5
+	challengeTTL  = 5 * time.Minute
+	maxChallenges = 5
 )
 
 var errChallengeInvalid = errors.New("auth: challenge is invalid")

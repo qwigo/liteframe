@@ -41,7 +41,7 @@ func parseDBSCProof(raw string, mode dbscProofMode, stored []byte) (pub []byte, 
 		}
 	}()
 
-	proof, err := proofJWT(raw)
+	proof, err := parseSFString(raw)
 	if err != nil {
 		return nil, "", err
 	}
@@ -102,7 +102,7 @@ func parseDBSCProof(raw string, mode dbscProofMode, stored []byte) (pub []byte, 
 	return nil, jti, nil
 }
 
-func proofJWT(raw string) (string, error) {
+func parseSFString(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errInvalidProof

@@ -196,7 +196,7 @@ func (a *Authenticator) serveDBSCRefresh(w http.ResponseWriter, r *http.Request)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	gotID, err := proofJWT(r.Header.Get(headerSecSecureSessionID))
+	gotID, err := parseSFString(r.Header.Get(headerSecSecureSessionID))
 	if err != nil || gotID != sess.Device.Identifier {
 		w.WriteHeader(http.StatusUnauthorized)
 		return

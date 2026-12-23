@@ -220,6 +220,7 @@ func (a *Authenticator) serveLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ClearSessionCookie(w)
+	ClearBoundCookie(w)
 	w.Header().Set(headerClearSiteData, clearSiteDataValue)
 	if incomplete {
 		w.Header().Set(HeaderLogoutIncomplete, LogoutIncompleteValue)
