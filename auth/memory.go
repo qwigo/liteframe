@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"sync"
 	"time"
 )
@@ -46,7 +47,8 @@ func NewMemoryStore(clock Clock, idle, absolute time.Duration, status PrincipalS
 }
 
 // FailNext makes the next Create, Check, CompareRotation, Revoke,
-// RevokeAllForUser, RevokeByPublicID, or ListForUser call return err.
+// RevokeAllForUser, RevokeByPublicID, ListForUser, AddChallenge,
+// ConsumeChallenge, or BindDevice call return err.
 // Used by middleware tests to prove fail-closed 503 handling. A nil err
 // clears a pending failure.
 func (s *MemoryStore) FailNext(err error) {
@@ -308,6 +310,128 @@ func (s *MemoryStore) lookupLiveLocked(plainSessionID, accountID, userID string)
 		return nil, ErrNoSession
 	}
 	return rec, nil
+}
+
+const (
+	challengeTTL   = 5 * time.Minute
+	maxChallenges  = 5
+)
+
+var errChallengeInvalid = errors.New("auth: challenge is invalid")
+var errDeviceKeyPresent = errors.New("auth: device key already stored")
+var errDeviceKeyRequired = errors.New("auth: device public key is required")
+
+// AddChallenge stores a random single-use challenge on the session.
+func (s *MemoryStore) AddChallenge(ctx context.Context, plainSessionID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return "", err
+	}
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return "", ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return "", ErrNoSession
+	}
+	ch := rand.Text()
+	rec.Device.Challenges = append(rec.Device.Challenges, DeviceChallenge{
+		Value:     ch,
+		ExpiresAt: now.Add(challengeTTL),
+	})
+	rec.Device.Challenges = pruneChallenges(rec.Device.Challenges, now)
+	return ch, nil
+}
+
+// ConsumeChallenge removes an unused, unexpired challenge. Replay and
+// expiry fail without affecting other challenges.
+func (s *MemoryStore) ConsumeChallenge(ctx context.Context, plainSessionID, challenge string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return err
+	}
+	if challenge == "" {
+		return errChallengeInvalid
+	}
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return ErrNoSession
+	}
+	for i, ch := range rec.Device.Challenges {
+		if ch.Value != challenge {
+			continue
+		}
+		rec.Device.Challenges = append(rec.Device.Challenges[:i], rec.Device.Challenges[i+1:]...)
+		if !now.Before(ch.ExpiresAt) {
+			return errChallengeInvalid
+		}
+		return nil
+	}
+	return errChallengeInvalid
+}
+
+// BindDevice stores publicKey and a new session_identifier. A second
+// call with any key fails and leaves the stored key unchanged.
+func (s *MemoryStore) BindDevice(ctx context.Context, plainSessionID string, publicKey []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.consumeFailLocked(); err != nil {
+		return "", err
+	}
+	if len(publicKey) == 0 {
+		return "", errDeviceKeyRequired
+	}
+	rec, ok := s.sessions[hashSessionID(plainSessionID)]
+	if !ok {
+		return "", ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		delete(s.sessions, rec.IDHash)
+		return "", ErrNoSession
+	}
+	if len(rec.Device.PublicKey) > 0 {
+		return rec.Device.Identifier, errDeviceKeyPresent
+	}
+	id := rand.Text()
+	for id == plainSessionID || id == rec.PublicID {
+		id = rand.Text()
+	}
+	rec.Device.PublicKey = append([]byte(nil), publicKey...)
+	rec.Device.BoundAt = now
+	rec.Device.Identifier = id
+	return id, nil
+}
+
+func pruneChallenges(in []DeviceChallenge, now time.Time) []DeviceChallenge {
+	var live []DeviceChallenge
+	for _, ch := range in {
+		if now.Before(ch.ExpiresAt) {
+			live = append(live, ch)
+		}
+	}
+	if len(live) > maxChallenges {
+		live = append([]DeviceChallenge(nil), live[len(live)-maxChallenges:]...)
+	}
+	return live
 }
 
 func (s *MemoryStore) publicIDLocked(publicID string) bool {

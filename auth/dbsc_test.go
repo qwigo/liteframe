@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,49 @@ import (
 	"testing"
 	"time"
 )
+
+func TestConsumeChallengeReplayFails(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := store.AddChallenge(ctx, plain)
+	if err != nil {
+		t.Fatalf("AddChallenge() error = %v", err)
+	}
+	if ch == "" {
+		t.Fatal("AddChallenge() returned empty challenge")
+	}
+	if err := store.ConsumeChallenge(ctx, plain, ch); err != nil {
+		t.Fatalf("first ConsumeChallenge() error = %v", err)
+	}
+	if err := store.ConsumeChallenge(ctx, plain, ch); err == nil {
+		t.Fatal("replay ConsumeChallenge() succeeded, want failure")
+	}
+}
+
+func TestConsumeChallengeExpiredFails(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := NewMemoryStore(clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := store.AddChallenge(ctx, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(6 * time.Minute)
+	if err := store.ConsumeChallenge(ctx, plain, ch); err == nil {
+		t.Fatal("ConsumeChallenge() after 6 minutes succeeded, want failure")
+	}
+}
 
 func TestNewTokenServiceDefaultDBSCFalse(t *testing.T) {
 	cfg := validConfig(t)
