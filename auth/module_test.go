@@ -19,6 +19,50 @@ func moduleRootGoMod(t *testing.T) string {
 }
 
 func TestModuleMetadata(t *testing.T) {
+	text := readGoMod(t)
+	mod, goVer := parseGoModHeader(text)
+	if mod != "github.com/qwigo/liteframe" {
+		t.Fatalf("module path: want github.com/qwigo/liteframe, got %q", mod)
+	}
+	if !goVersionAtLeast(goVer, 1, 27, 5) {
+		t.Fatalf("go version must be 1.27.5 or later on 1.27 (never below 1.27.5); go.mod has %q", goVer)
+	}
+}
+
+func TestAllowedDependencies(t *testing.T) {
+	direct := directRequires(parseRequires(readGoMod(t)))
+	floors := []struct {
+		path string
+		min  string
+	}{
+		{path: "github.com/golang-jwt/jwt/v5", min: "v5.4.0"},
+		{path: "github.com/coreos/go-oidc/v3", min: "v3.22.0"},
+		{path: "golang.org/x/oauth2", min: "v0.38.0"},
+	}
+	allowed := make(map[string]string, len(floors))
+	for _, floor := range floors {
+		allowed[floor.path] = floor.min
+		t.Run(floor.path, func(t *testing.T) {
+			got, ok := direct[floor.path]
+			if !ok {
+				t.Fatalf("go.mod must require %s at %s or later", floor.path, floor.min)
+			}
+			if !moduleVersionAtLeast(got, floor.min) {
+				t.Fatalf("%s version must be %s or later; go.mod has %s", floor.path, floor.min, got)
+			}
+		})
+	}
+	t.Run("no extra direct requires", func(t *testing.T) {
+		for path := range direct {
+			if _, ok := allowed[path]; !ok {
+				t.Errorf("unexpected direct require %s (only jwt/v5, go-oidc/v3, and x/oauth2 are allowed)", path)
+			}
+		}
+	})
+}
+
+func readGoMod(t *testing.T) string {
+	t.Helper()
 	path := moduleRootGoMod(t)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -27,14 +71,7 @@ func TestModuleMetadata(t *testing.T) {
 		}
 		t.Fatalf("cannot read go.mod at %s: %v", path, err)
 	}
-
-	mod, goVer := parseGoModHeader(string(data))
-	if mod != "github.com/qwigo/liteframe" {
-		t.Fatalf("module path: want github.com/qwigo/liteframe, got %q", mod)
-	}
-	if !goVersionAtLeast(goVer, 1, 27, 5) {
-		t.Fatalf("go version must be 1.27.5 or later on 1.27 (never below 1.27.5); go.mod has %q", goVer)
-	}
+	return string(data)
 }
 
 func parseGoModHeader(text string) (module, goVersion string) {
@@ -59,6 +96,68 @@ func parseGoModHeader(text string) (module, goVersion string) {
 		}
 	}
 	return module, goVersion
+}
+
+type goModRequire struct {
+	path     string
+	version  string
+	indirect bool
+}
+
+func parseRequires(text string) []goModRequire {
+	var out []goModRequire
+	inBlock := false
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		indirect := strings.Contains(line, "// indirect")
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		if strings.HasPrefix(line, "require (") || line == "require (" {
+			inBlock = true
+			continue
+		}
+		if inBlock && line == ")" {
+			inBlock = false
+			continue
+		}
+		fields := strings.Fields(line)
+		if !inBlock && len(fields) >= 3 && fields[0] == "require" {
+			out = append(out, goModRequire{path: fields[1], version: fields[2], indirect: indirect})
+			continue
+		}
+		if inBlock && len(fields) >= 2 {
+			out = append(out, goModRequire{path: fields[0], version: fields[1], indirect: indirect})
+		}
+	}
+	return out
+}
+
+func directRequires(reqs []goModRequire) map[string]string {
+	out := make(map[string]string)
+	for _, req := range reqs {
+		if req.indirect {
+			continue
+		}
+		out[req.path] = req.version
+	}
+	return out
+}
+
+func moduleVersionAtLeast(got, min string) bool {
+	gMaj, gMin, gPatch, gOK := parseDottedVersion(got)
+	mMaj, mMin, mPatch, mOK := parseDottedVersion(min)
+	if !gOK || !mOK {
+		return false
+	}
+	return goVersionAtLeast(formatDotted(gMaj, gMin, gPatch), mMaj, mMin, mPatch)
+}
+
+func formatDotted(major, minor, patch int) string {
+	return strconv.Itoa(major) + "." + strconv.Itoa(minor) + "." + strconv.Itoa(patch)
 }
 
 func goVersionAtLeast(version string, minMajor, minMinor, minPatch int) bool {
