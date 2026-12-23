@@ -129,13 +129,21 @@ func (a *Authenticator) lookupSession(r *http.Request) (claims *Claims, sess *Se
 }
 
 func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bool) {
+	writeAuthChallenge(w, r, "/login", clearCookie)
+}
+
+func writeReauthRequired(w http.ResponseWriter, r *http.Request) {
+	writeAuthChallenge(w, r, "/reauth", false)
+}
+
+func writeAuthChallenge(w http.ResponseWriter, r *http.Request, path string, clearCookie bool) {
 	if clearCookie {
 		ClearSessionCookie(w)
 	}
 	setAuthCacheHeaders(w)
 
 	if isHTMXFragment(r) {
-		loc := loginLocation(nextFromHXCurrentURL(r.Header.Get(headerHXCurrentURL), r.Host))
+		loc := challengeLocation(path, nextFromHXCurrentURL(r.Header.Get(headerHXCurrentURL), r.Host))
 		w.Header().Set(headerHXRedirect, loc)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -143,10 +151,10 @@ func writeUnauthenticated(w http.ResponseWriter, r *http.Request, clearCookie bo
 
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		next := SafeNext(r.URL.RequestURI())
-		http.Redirect(w, r, loginLocation(next), http.StatusFound)
+		http.Redirect(w, r, challengeLocation(path, next), http.StatusFound)
 		return
 	}
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	http.Redirect(w, r, path, http.StatusSeeOther)
 }
 
 func isHTMXFragment(r *http.Request) bool {
@@ -186,13 +194,13 @@ func nextFromHXCurrentURL(raw, host string) string {
 	return safe
 }
 
-func loginLocation(next string) string {
+func challengeLocation(path, next string) string {
 	if next == "" {
-		return "/login"
+		return path
 	}
 	v := url.Values{}
 	v.Set("next", next)
-	return "/login?" + v.Encode()
+	return path + "?" + v.Encode()
 }
 
 func setAuthCacheHeaders(w http.ResponseWriter) {

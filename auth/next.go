@@ -50,7 +50,7 @@ func SafeNext(raw string) string {
 		return "/"
 	}
 	cleaned := path.Clean(decoded)
-	if isLoginOrLogoutPath(decoded) || isLoginOrLogoutPath(cleaned) {
+	if isAuthPath(decoded) || isAuthPath(cleaned) {
 		return "/"
 	}
 
@@ -60,8 +60,8 @@ func SafeNext(raw string) string {
 	return u.Path
 }
 
-func isLoginOrLogoutPath(p string) bool {
-	return p == "/login" || p == "/logout"
+func isAuthPath(p string) bool {
+	return p == "/login" || p == "/logout" || p == "/reauth"
 }
 
 func hasUnsafeChars(s string) bool {
