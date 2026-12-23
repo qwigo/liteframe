@@ -25,7 +25,6 @@ func testAuth(t *testing.T, clock *FakeClock) (*Authenticator, *MemoryStore) {
 		Tokens:  mustService(t, clock),
 		Store:   store,
 		Limiter: NewMemoryLimiter(clock, 0),
-		Clock:   clock,
 	}, store
 }
 
@@ -251,6 +250,21 @@ func TestRequireLoginRevokedSession(t *testing.T) {
 	}
 	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); !errors.Is(err, ErrNoSession) {
 		t.Fatalf("Check after revoke error = %v, want ErrNoSession", err)
+	}
+}
+
+func TestRequireLoginNilDepsFailClosed(t *testing.T) {
+	h := (&Authenticator{}).RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler called")
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("Set-Cookie = %q, want absent", rec.Header().Get("Set-Cookie"))
 	}
 }
 

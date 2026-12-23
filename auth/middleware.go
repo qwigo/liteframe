@@ -31,8 +31,6 @@ type Authenticator struct {
 	// (tests); production hosts should set a limiter, and a shared
 	// limiter when running more than one process.
 	Limiter FailedAttemptLimiter
-	// Clock is used by WaitSessionOrStop. Nil uses RealClock.
-	Clock Clock
 	// TrustedProxies are IP addresses or CIDRs allowed to set
 	// X-Forwarded-For. Empty means X-Forwarded-For is ignored.
 	TrustedProxies []string

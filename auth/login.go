@@ -55,6 +55,10 @@ func (a *Authenticator) LoginHandler() http.Handler {
 
 func (a *Authenticator) serveLogin(w http.ResponseWriter, r *http.Request) {
 	setAuthCacheHeaders(w)
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -133,6 +137,9 @@ func (a *Authenticator) verifyPassword(ctx context.Context, email, password stri
 // reused (Store.Create generates them). sameSite is Strict for password
 // login and Lax for later OAuth callbacks.
 func (a *Authenticator) CompleteLogin(w http.ResponseWriter, r *http.Request, accountID, userID, next string, sameSite http.SameSite) error {
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		return errors.New("auth: authenticator is not configured")
+	}
 	setAuthCacheHeaders(w)
 	if old := a.validSessionID(r); old != "" {
 		if err := a.Store.Revoke(r.Context(), old); err != nil {
@@ -186,7 +193,13 @@ func (a *Authenticator) serveLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	incomplete := false
-	if cookies := r.CookiesNamed(SessionCookieName); len(cookies) == 1 {
+	cookies := r.CookiesNamed(SessionCookieName)
+	if a == nil || a.Tokens == nil || a.Store == nil {
+		if len(cookies) > 0 {
+			incomplete = true
+			a.logf("auth: session revoke failed during logout; sign-out may be incomplete")
+		}
+	} else if len(cookies) == 1 {
 		claims, err := a.Tokens.Validate(cookies[0].Value, TokenTypeSession)
 		if err == nil && claims != nil {
 			if err := a.Store.Revoke(r.Context(), claims.SessionID); err != nil {
