@@ -31,6 +31,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/qwigo/liteframe/auth"
 )
@@ -77,7 +78,12 @@ func main() {
 		log.Fatal(err)
 	}
 
-	log.Fatal(http.ListenAndServe("localhost:8080", handler))
+	srv := &http.Server{
+		Addr:              "localhost:8080",
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 }
 
 type exampleVerifier struct{}
