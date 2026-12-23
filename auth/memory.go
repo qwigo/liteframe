@@ -108,6 +108,9 @@ func (s *MemoryStore) Check(ctx context.Context, plainSessionID, accountID, user
 			return nil, ErrNoSession
 		}
 	}
+	if now.Sub(rec.LastSeenAt) >= time.Minute {
+		rec.LastSeenAt = now
+	}
 	return cloneSession(rec), nil
 }
 

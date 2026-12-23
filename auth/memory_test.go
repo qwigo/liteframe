@@ -172,3 +172,37 @@ func TestMemoryStoreCheckRejectsMismatchTimeoutsDisabled(t *testing.T) {
 		}
 	})
 }
+
+func TestMemoryStoreLastSeenUpdatesAtMostOnceAMinute(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	store := NewMemoryStore(clock, 0, 0, nil)
+	id, rec, err := store.Create(ctx, CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.LastSeenAt.Equal(t0) {
+		t.Fatalf("Create last-seen = %v, want %v", rec.LastSeenAt, t0)
+	}
+
+	clock.Advance(30 * time.Second)
+	got, err := store.Check(ctx, id, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastSeenAt.Equal(t0) {
+		t.Fatalf("last-seen after 30s = %v, want unchanged %v", got.LastSeenAt, t0)
+	}
+
+	clock.Advance(31 * time.Second)
+	got, err = store.Check(ctx, id, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clock.Now()
+	if !got.LastSeenAt.Equal(now) {
+		t.Fatalf("last-seen after 61s = %v, want %v", got.LastSeenAt, now)
+	}
+}
