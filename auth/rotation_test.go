@@ -109,3 +109,98 @@ func TestCompareRotationIssuesPendingOnceAtTenMinutes(t *testing.T) {
 		t.Fatalf("LastFullSignIn = %v, want unchanged %v", got.LastFullSignIn, t0)
 	}
 }
+
+func TestCompareRotationPromotesPendingOnce(t *testing.T) {
+	clock, store, plain, rec, t0 := rotationFixture(t)
+	clock.Advance(RotationInterval)
+	out, err := store.CompareRotation(context.Background(), plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := out.PendingRID
+	oldCurrent := rec.Rotation.CurrentID
+
+	promoted, err := store.CompareRotation(context.Background(), plain, pending)
+	if err != nil {
+		t.Fatalf("promote CompareRotation() error = %v", err)
+	}
+	if promoted.Status != RotationAccepted {
+		t.Fatalf("promote Status = %v, want RotationAccepted", promoted.Status)
+	}
+	if promoted.IssuePendingToken {
+		t.Fatal("promote must not issue another pending token")
+	}
+
+	got, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending {
+		t.Fatalf("CurrentID = %q, want pending %q", got.Rotation.CurrentID, pending)
+	}
+	if got.Rotation.PendingID != "" {
+		t.Fatalf("PendingID = %q, want empty after promote", got.Rotation.PendingID)
+	}
+	if got.Rotation.PreviousID != oldCurrent {
+		t.Fatalf("PreviousID = %q, want old current %q", got.Rotation.PreviousID, oldCurrent)
+	}
+	wantUntil := clock.Now().Add(PreviousRIDWindow)
+	if !got.Rotation.PreviousUntil.Equal(wantUntil) {
+		t.Fatalf("PreviousUntil = %v, want %v", got.Rotation.PreviousUntil, wantUntil)
+	}
+	if !got.LastFullSignIn.Equal(t0) {
+		t.Fatalf("LastFullSignIn = %v, want unchanged %v", got.LastFullSignIn, t0)
+	}
+
+	again, err := store.CompareRotation(context.Background(), plain, pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Status != RotationAccepted {
+		t.Fatalf("second present of promoted rid Status = %v, want RotationAccepted", again.Status)
+	}
+	got, err = store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending || got.Rotation.PendingID != "" {
+		t.Fatalf("second promote mutated rotation: %+v", got.Rotation)
+	}
+	if got.Rotation.PreviousID != oldCurrent {
+		t.Fatalf("PreviousID changed after presenting current: %q", got.Rotation.PreviousID)
+	}
+}
+
+func TestCompareRotationPreviousWindow(t *testing.T) {
+	clock, store, plain, rec, _ := rotationFixture(t)
+	clock.Advance(RotationInterval)
+	out, err := store.CompareRotation(context.Background(), plain, rec.Rotation.CurrentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCurrent := rec.Rotation.CurrentID
+	if _, err := store.CompareRotation(context.Background(), plain, out.PendingRID); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.Advance(59 * time.Second)
+	prev, err := store.CompareRotation(context.Background(), plain, oldCurrent)
+	if err != nil {
+		t.Fatalf("previous at +59s error = %v", err)
+	}
+	if prev.Status != RotationAccepted {
+		t.Fatalf("previous at +59s Status = %v, want RotationAccepted", prev.Status)
+	}
+	if prev.IssuePendingToken {
+		t.Fatal("previous accept must not issue a pending token")
+	}
+
+	clock.Advance(2 * time.Second) // +61s from promote
+	expired, err := store.CompareRotation(context.Background(), plain, oldCurrent)
+	if err != nil {
+		t.Fatalf("previous at +61s error = %v", err)
+	}
+	if expired.Status != RotationReuse {
+		t.Fatalf("previous at +61s Status = %v, want RotationReuse", expired.Status)
+	}
+}

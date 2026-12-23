@@ -170,7 +170,8 @@ func (s *MemoryStore) CompareRotation(ctx context.Context, plainSessionID, rid s
 }
 
 func (s *MemoryStore) compareRotationLocked(rec *Session, rid string, now time.Time) (RotationOutcome, error) {
-	if rid == rec.Rotation.CurrentID {
+	switch {
+	case rid == rec.Rotation.CurrentID:
 		out := RotationOutcome{Status: RotationAccepted}
 		if rec.Rotation.PendingID != "" {
 			out.IssuePendingToken = true
@@ -184,12 +185,19 @@ func (s *MemoryStore) compareRotationLocked(rec *Session, rid string, now time.T
 			out.PendingRID = pending
 		}
 		return out, nil
+	case rec.Rotation.PendingID != "" && rid == rec.Rotation.PendingID:
+		rec.Rotation.PreviousID = rec.Rotation.CurrentID
+		rec.Rotation.PreviousUntil = now.Add(PreviousRIDWindow)
+		rec.Rotation.CurrentID = rec.Rotation.PendingID
+		rec.Rotation.CurrentAt = now
+		rec.Rotation.PendingID = ""
+		return RotationOutcome{Status: RotationAccepted}, nil
+	case rec.Rotation.PreviousID != "" && rid == rec.Rotation.PreviousID && !now.After(rec.Rotation.PreviousUntil):
+		return RotationOutcome{Status: RotationAccepted}, nil
+	default:
+		delete(s.sessions, rec.IDHash)
+		return RotationOutcome{Status: RotationReuse}, nil
 	}
-	// Pending promote, previous window, and reuse are implemented in
-	// later commits of this issue. Unknown rids fail closed as reuse
-	// once those paths land; until then, reject as ErrNoSession so
-	// callers do not treat a stolen rid as authenticated.
-	return RotationOutcome{}, ErrNoSession
 }
 
 // Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
