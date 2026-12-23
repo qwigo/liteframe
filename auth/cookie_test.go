@@ -71,6 +71,65 @@ func assertHostSessionCookie(t *testing.T, rec *httptest.ResponseRecorder, wantV
 	}
 }
 
+func TestReadSessionCookie(t *testing.T) {
+	cases := []struct {
+		name    string
+		cookies []*http.Cookie
+		want    string
+		ok      bool
+	}{
+		{
+			name: "no cookie",
+		},
+		{
+			name:    "one session cookie",
+			cookies: []*http.Cookie{{Name: SessionCookieName, Value: "abc"}},
+			want:    "abc",
+			ok:      true,
+		},
+		{
+			name: "two session cookies",
+			cookies: []*http.Cookie{
+				{Name: SessionCookieName, Value: "abc"},
+				{Name: SessionCookieName, Value: "def"},
+			},
+		},
+		{
+			name:    "unrelated cookie names ignored",
+			cookies: []*http.Cookie{{Name: "session", Value: "abc"}, {Name: "other", Value: "xyz"}},
+		},
+		{
+			name: "two Cookie headers",
+			cookies: []*http.Cookie{
+				{Name: SessionCookieName, Value: "one"},
+				{Name: SessionCookieName, Value: "two"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+			for _, c := range tc.cookies {
+				req.AddCookie(c)
+			}
+			got, ok := ReadSessionCookie(req)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("ReadSessionCookie() = %q, %v; want %q, %v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	t.Run("two Cookie header lines", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+		req.Header.Add("Cookie", SessionCookieName+"=abc")
+		req.Header.Add("Cookie", SessionCookieName+"=def")
+		got, ok := ReadSessionCookie(req)
+		if ok || got != "" {
+			t.Fatalf("ReadSessionCookie() = %q, %v; want empty, false", got, ok)
+		}
+	})
+}
+
 func parseSingleSetCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
 	t.Helper()
 	cookies := rec.Result().Cookies()
