@@ -39,6 +39,11 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"single-process",
 		"Protect",
 		"OriginConfig",
+		"RequireLogin",
+		"LoginHandler",
+		"LogoutHandler",
+		"ClaimsFromContext",
+		"PasswordVerifier",
 	} {
 		if !strings.Contains(src, name) {
 			t.Fatalf("example source missing %q", name)

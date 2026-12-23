@@ -1,5 +1,5 @@
-// Command example wires TokenService, MemoryStore, and Protect from the host
-// environment.
+// Command example wires TokenService, MemoryStore, Protect, RequireLogin,
+// and login/logout handlers from the host environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -10,20 +10,28 @@
 //
 // MemoryStore is for tests and single-process development only. It cannot
 // provide atomicity across processes; use a Postgres or Redis Store in
-// production. Missing or invalid settings are fatal: the process must not
-// start with a half-configured service.
+// production. MemoryLimiter is likewise in-process only; production hosts
+// that run more than one process must share failed-attempt counters.
+// Missing or invalid settings are fatal: the process must not start with
+// a half-configured service.
 //
 // Protect wraps the whole application, including /login and /logout. Set
 // Config.EnableHSTS in production (COP depends on HTTPS). TrustedOrigins
 // stays empty unless the host lists extra origins explicitly.
+//
+// This example does not ship a login HTML page or user table. Hosts render
+// /login and implement PasswordVerifier.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/qwigo/liteframe/auth"
 )
@@ -46,13 +54,43 @@ func main() {
 	// MemoryStore is for tests and single-process development only.
 	store := auth.NewMemoryStore(nil, 0, 0, nil)
 
+	authn := &auth.Authenticator{
+		Tokens:   svc,
+		Store:    store,
+		Verifier: exampleVerifier{},
+		Limiter:  auth.NewMemoryLimiter(nil, 0),
+	}
+
 	mux := http.NewServeMux()
+	mux.Handle("POST /login", authn.LoginHandler())
+	mux.Handle("POST /logout", authn.LogoutHandler())
+	mux.Handle("GET /secret", authn.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, ok := auth.ClaimsFromContext(r.Context())
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, claims.AccountID)
+	})))
+
 	handler, err := auth.Protect(mux, cfg.OriginConfig())
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	_, _, _ = svc, store, handler
+	srv := &http.Server{
+		Addr:              "localhost:8080",
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
+}
+
+type exampleVerifier struct{}
+
+func (exampleVerifier) Verify(ctx context.Context, email, password string) (string, string, error) {
+	auth.DummyCompare(password)
+	return "", "", auth.ErrInvalidCredentials
 }
 
 func parseSessionKeys(raw string) (map[string]string, error) {

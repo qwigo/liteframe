@@ -29,6 +29,9 @@ go.work.sum
 # env file
 .env
 
+# go test -fuzz cache (seeds live in *_fuzz_test.go)
+**/testdata/fuzz/
+
 # Editor/IDE
 # .idea/
 # .vscode/

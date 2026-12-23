@@ -28,17 +28,21 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 
 ## Example wiring
 
-`example/main.go` constructs `TokenService`, an in-memory session store, and
-`Protect` (cross-origin protection around the whole mux) from:
+`example/main.go` constructs `TokenService`, an in-memory session store,
+`Protect` (cross-origin protection around the whole mux), `RequireLogin`,
+and POST `/login` and `/logout` from:
 
 - `LITEFRAME_ISSUER`
 - `LITEFRAME_ACTIVE_KID`
 - `LITEFRAME_SESSION_KEYS` — JSON object of key ID to standard-base64 secret
 
-`MemoryStore` is for tests and single-process development only. It is not
-cross-process atomic. Do not commit key values.
+`MemoryStore` and `MemoryLimiter` are for tests and single-process
+development only. They are not cross-process atomic. Do not commit key
+values. Hosts implement `PasswordVerifier` and render `/login`; liteframe
+does not ship a login page or user table.
 
 The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
 no `Domain`). Wrap the application with `auth.Protect`; enable HSTS in
 production via `Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
-`AddInsecureBypassPattern`.
+`AddInsecureBypassPattern`. Protected handlers read IDs from
+`ClaimsFromContext`, never from query or form.
