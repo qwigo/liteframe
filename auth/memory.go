@@ -199,6 +199,7 @@ func (s *MemoryStore) ListForUser(ctx context.Context, accountID, userID string)
 			continue
 		}
 		if sessionTimedOut(rec, now, s.idle, s.absolute) {
+			delete(s.sessions, rec.IDHash)
 			continue
 		}
 		out = append(out, SessionInfo{

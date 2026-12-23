@@ -43,6 +43,8 @@ type SessionInfo struct {
 // PrincipalStatus reports whether an account or user is disabled. MemoryStore
 // accepts an optional implementation; a Disabled error is returned as-is from
 // Check (not converted to ErrNoSession) so middleware can fail closed.
+// Implementations must not call Store.Check (MemoryStore invokes Disabled
+// from Check).
 type PrincipalStatus interface {
 	Disabled(ctx context.Context, accountID, userID string) (bool, error)
 }
