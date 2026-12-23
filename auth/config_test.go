@@ -170,3 +170,42 @@ func TestNewTokenServiceRejectsInvalidSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestNewTokenServiceAcceptsValidConfig(t *testing.T) {
+	cfg := validConfig(t)
+	svc, err := NewTokenService(cfg)
+	if err != nil {
+		t.Fatalf("NewTokenService() error = %v, want nil", err)
+	}
+	if svc == nil {
+		t.Fatal("NewTokenService() service = nil")
+	}
+}
+
+func TestNewTokenServiceZeroDurationsUseDefaults(t *testing.T) {
+	cfg := validConfig(t)
+	cfg.AbsoluteLifetime = 0
+	cfg.IdleTimeout = 0
+	svc, err := NewTokenService(cfg)
+	if err != nil {
+		t.Fatalf("NewTokenService() error = %v, want nil", err)
+	}
+	if svc.absolute != 12*time.Hour {
+		t.Fatalf("absolute = %v, want 12h", svc.absolute)
+	}
+	if svc.idle != time.Hour {
+		t.Fatalf("idle = %v, want 1h", svc.idle)
+	}
+}
+
+func TestNewTokenServiceRejectsUnpaddedBase64(t *testing.T) {
+	cfg := validConfig(t)
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = byte(i)
+	}
+	cfg.Keys = map[string]string{"k1": base64.RawStdEncoding.EncodeToString(raw)}
+	if _, err := NewTokenService(cfg); err == nil {
+		t.Fatal("NewTokenService() accepted RawStdEncoding key, want error")
+	}
+}
