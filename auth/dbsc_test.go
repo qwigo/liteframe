@@ -677,6 +677,51 @@ func TestDBSCRegisterAcceptsPendingRID(t *testing.T) {
 	}
 }
 
+func TestDBSCRegisterAcceptsPreviousRID(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, store := testAuthDBSC(t, clock)
+	plain, token := issueSession(t, a, store, "acct_1", "user_1")
+	h := protected(a)
+	clock.Advance(RotationInterval)
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	pending := cookieNamed(t, rec, SessionCookieName)
+	req = httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: pending.Value})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("promote status = %d", rec.Code)
+	}
+	sess, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Rotation.PreviousID == "" {
+		t.Fatal("expected previous rid after promotion")
+	}
+	before := snapshotRotation(sess)
+	priv := mustP256(t)
+	ch, err := store.AddChallenge(context.Background(), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := doDBSCRegister(t, a, token, signDBSCProof(t, priv, ch, true, jwt.SigningMethodES256, dbscProofTyp))
+	if reg.Code != http.StatusOK {
+		t.Fatalf("register with previous rid status = %d, want 200", reg.Code)
+	}
+	after, err := store.Check(context.Background(), plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotationChanged(before, after.Rotation) {
+		t.Fatalf("register rotated: before=%+v after=%+v", before, after.Rotation)
+	}
+}
+
 func TestRequireLoginBoundCookieWrongSessionRefused(t *testing.T) {
 	clock := &FakeClock{}
 	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
