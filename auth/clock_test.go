@@ -19,6 +19,27 @@ func TestFakeClockSetAndAdvance(t *testing.T) {
 	}
 }
 
+func TestFakeClockAfter(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &FakeClock{}
+	clock.Set(t0)
+	ch := clock.After(time.Minute)
+	select {
+	case <-ch:
+		t.Fatal("After fired before Advance")
+	default:
+	}
+	clock.Advance(time.Minute)
+	select {
+	case got := <-ch:
+		if !got.Equal(t0.Add(time.Minute)) {
+			t.Fatalf("After received %v, want %v", got, t0.Add(time.Minute))
+		}
+	default:
+		t.Fatal("After did not fire after Advance")
+	}
+}
+
 func TestRealClockNowIsCloseToTimeNow(t *testing.T) {
 	var clock RealClock
 	before := time.Now()
