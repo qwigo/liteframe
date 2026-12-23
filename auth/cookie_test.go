@@ -15,12 +15,24 @@ func TestSetSessionCookieStrictAttributes(t *testing.T) {
 	if SessionCookieName != "__Host-session" {
 		t.Fatalf("SessionCookieName = %q, want __Host-session", SessionCookieName)
 	}
+	assertHostSessionCookie(t, rec, token, http.SameSiteStrictMode, true)
+}
+
+func TestSetSessionCookieLaxAttributes(t *testing.T) {
+	const token = "oauth.jwt.token"
+	rec := httptest.NewRecorder()
+	SetSessionCookie(rec, token, http.SameSiteLaxMode)
+	assertHostSessionCookie(t, rec, token, http.SameSiteLaxMode, true)
+}
+
+func assertHostSessionCookie(t *testing.T, rec *httptest.ResponseRecorder, wantValue string, wantSameSite http.SameSite, sessionLifetime bool) {
+	t.Helper()
 	c := parseSingleSetCookie(t, rec)
 	if c.Name != SessionCookieName {
 		t.Fatalf("Name = %q, want %q", c.Name, SessionCookieName)
 	}
-	if c.Value != token {
-		t.Fatalf("Value = %q, want %q", c.Value, token)
+	if c.Value != wantValue {
+		t.Fatalf("Value = %q, want %q", c.Value, wantValue)
 	}
 	if c.Path != "/" {
 		t.Fatalf("Path = %q, want /", c.Path)
@@ -34,14 +46,8 @@ func TestSetSessionCookieStrictAttributes(t *testing.T) {
 	if !c.Secure {
 		t.Fatal("Secure = false, want true")
 	}
-	if c.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("SameSite = %v, want Strict", c.SameSite)
-	}
-	if c.MaxAge != 0 {
-		t.Fatalf("MaxAge = %d, want 0 (session cookie, no Max-Age)", c.MaxAge)
-	}
-	if !c.Expires.IsZero() {
-		t.Fatalf("Expires = %v, want unset", c.Expires)
+	if c.SameSite != wantSameSite {
+		t.Fatalf("SameSite = %v, want %v", c.SameSite, wantSameSite)
 	}
 
 	raw := rawSetCookie(t, rec)
@@ -49,11 +55,19 @@ func TestSetSessionCookieStrictAttributes(t *testing.T) {
 	if strings.Contains(lower, "domain=") {
 		t.Fatalf("raw Set-Cookie has Domain=: %s", raw)
 	}
-	if strings.Contains(lower, "max-age=") {
-		t.Fatalf("raw Set-Cookie has Max-Age=: %s", raw)
-	}
-	if strings.Contains(lower, "expires=") {
-		t.Fatalf("raw Set-Cookie has Expires=: %s", raw)
+	if sessionLifetime {
+		if c.MaxAge != 0 {
+			t.Fatalf("MaxAge = %d, want 0 (session cookie, no Max-Age)", c.MaxAge)
+		}
+		if !c.Expires.IsZero() {
+			t.Fatalf("Expires = %v, want unset", c.Expires)
+		}
+		if strings.Contains(lower, "max-age=") {
+			t.Fatalf("raw Set-Cookie has Max-Age=: %s", raw)
+		}
+		if strings.Contains(lower, "expires=") {
+			t.Fatalf("raw Set-Cookie has Expires=: %s", raw)
+		}
 	}
 }
 

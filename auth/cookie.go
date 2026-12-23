@@ -10,4 +10,12 @@ const SessionCookieName = "__Host-session"
 // sameSite is SameSiteStrict for password login and SameSiteLax for OAuth
 // callbacks. Secure and the __Host- prefix cannot be disabled.
 func SetSessionCookie(w http.ResponseWriter, value string, sameSite http.SameSite) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: sameSite,
+	})
 }
