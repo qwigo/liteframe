@@ -12,6 +12,15 @@ type OriginConfig struct {
 
 // Protect wraps next with http.NewCrossOriginProtection. Trusted origins
 // come only from cfg.TrustedOrigins. There is no insecure bypass pattern.
+// Protect panics if a TrustedOrigins entry is not a valid origin
+// (scheme://host[:port] with no path), so the process does not start with
+// a half-configured wrapper.
 func Protect(next http.Handler, cfg OriginConfig) http.Handler {
-	return next
+	cop := http.NewCrossOriginProtection()
+	for _, origin := range cfg.TrustedOrigins {
+		if err := cop.AddTrustedOrigin(origin); err != nil {
+			panic("auth: trusted origin " + origin + ": " + err.Error())
+		}
+	}
+	return cop.Handler(next)
 }

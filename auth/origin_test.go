@@ -3,6 +3,8 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -105,5 +107,37 @@ func TestProtectRejectsCrossSitePOST(t *testing.T) {
 				t.Fatalf("POST /logout handler ran %d times, want 0 for this case", p.logoutPosts)
 			}
 		})
+	}
+}
+
+func TestProtectTrustedOrigin(t *testing.T) {
+	const trusted = "https://app.example"
+	p := &originProbe{}
+	h := Protect(p.handler(), OriginConfig{TrustedOrigins: []string{trusted}})
+	req := originRequest(http.MethodPost, "https://example.test/login")
+	req.Header.Set("Origin", trusted)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trusted origin status = %d, want 200", rec.Code)
+	}
+
+	denied := Protect(p.handler(), OriginConfig{})
+	req = originRequest(http.MethodPost, "https://example.test/login")
+	req.Header.Set("Origin", trusted)
+	rec = httptest.NewRecorder()
+	denied.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("default config status = %d, want 403", rec.Code)
+	}
+}
+
+func TestProtectSourceHasNoInsecureBypass(t *testing.T) {
+	src, err := os.ReadFile("origin.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(src), "AddInsecureBypassPattern") {
+		t.Fatal("origin.go must not call or mention AddInsecureBypassPattern")
 	}
 }

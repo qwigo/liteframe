@@ -41,6 +41,12 @@ type Config struct {
 	IdleTimeout time.Duration
 	// Clock is used for iat/exp and validation. Nil means RealClock.
 	Clock Clock
+	// TrustedOrigins are extra origins passed to Protect. Empty by default.
+	TrustedOrigins []string
+	// EnableHSTS adds Strict-Transport-Security on Protect responses.
+	// Default false; enable in production because CrossOriginProtection
+	// depends on HTTPS.
+	EnableHSTS bool
 }
 
 // TokenService signs and validates session JWTs. Construct it once at startup
