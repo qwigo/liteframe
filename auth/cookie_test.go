@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSetSessionCookieStrictAttributes(t *testing.T) {
@@ -128,6 +129,40 @@ func TestReadSessionCookie(t *testing.T) {
 			t.Fatalf("ReadSessionCookie() = %q, %v; want empty, false", got, ok)
 		}
 	})
+}
+
+func TestClearSessionCookie(t *testing.T) {
+	rec := httptest.NewRecorder()
+	ClearSessionCookie(rec)
+
+	c := parseSingleSetCookie(t, rec)
+	if c.Name != SessionCookieName {
+		t.Fatalf("Name = %q, want %q", c.Name, SessionCookieName)
+	}
+	if c.Value != "" {
+		t.Fatalf("Value = %q, want empty", c.Value)
+	}
+	if c.Path != "/" {
+		t.Fatalf("Path = %q, want /", c.Path)
+	}
+	if c.Domain != "" {
+		t.Fatalf("Domain = %q, want empty", c.Domain)
+	}
+	if !c.HttpOnly {
+		t.Fatal("HttpOnly = false, want true")
+	}
+	if !c.Secure {
+		t.Fatal("Secure = false, want true")
+	}
+	if c.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("SameSite = %v, want Strict", c.SameSite)
+	}
+	if c.MaxAge >= 0 {
+		t.Fatalf("MaxAge = %d, want < 0", c.MaxAge)
+	}
+	if !c.Expires.Equal(time.Unix(0, 0).UTC()) {
+		t.Fatalf("Expires = %v, want unix 0", c.Expires)
+	}
 }
 
 func parseSingleSetCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
