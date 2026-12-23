@@ -11,8 +11,8 @@ import (
 // has passed, or the principal is disabled. Any other error is an internal
 // failure (fail closed).
 //
-// Device-binding methods are added in a later issue; backends persist
-// Rotation and Device fields now.
+// Device-binding methods persist challenges and the registered public key
+// on Session.Device. A stored key is never replaced.
 type Store interface {
 	Create(ctx context.Context, in CreateSession) (plainSessionID string, rec *Session, err error)
 	Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error)
@@ -24,6 +24,14 @@ type Store interface {
 	RevokeAllForUser(ctx context.Context, accountID, userID string) error
 	RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error
 	ListForUser(ctx context.Context, accountID, userID string) ([]SessionInfo, error)
+	// AddChallenge stores a single-use challenge on the session with a
+	// five-minute expiry and retains the few most recent values.
+	AddChallenge(ctx context.Context, plainSessionID string) (challenge string, err error)
+	// ConsumeChallenge succeeds only once for an unexpired challenge.
+	ConsumeChallenge(ctx context.Context, plainSessionID, challenge string) error
+	// BindDevice stores the public key and a DBSC session identifier.
+	// It fails if a key is already stored; the existing key is unchanged.
+	BindDevice(ctx context.Context, plainSessionID string, publicKey []byte) (identifier string, err error)
 }
 
 // CreateSession is the input to Store.Create. The store generates the
@@ -89,7 +97,6 @@ type RotationState struct {
 }
 
 // DeviceBinding holds Device Bound Session Credentials state from spec §16.
-// Zero until a later issue implements registration.
 type DeviceBinding struct {
 	PublicKey []byte
 	BoundAt   time.Time

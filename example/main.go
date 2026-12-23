@@ -1,6 +1,7 @@
 // Command example wires TokenService, MemoryStore, Protect, SecurityHeaders,
-// RequireLogin, RequireRecentAuth, ReauthHandler, login/logout, and optional
-// Google and Microsoft OAuth handlers from the host environment.
+// RequireLogin, RequireRecentAuth, ReauthHandler, login/logout, optional
+// Google and Microsoft OAuth handlers, and DBSC register/refresh from the
+// host environment.
 //
 // Required environment variables (no defaults, no development keys):
 //
@@ -8,6 +9,7 @@
 //	LITEFRAME_ACTIVE_KID     key id used to sign new tokens
 //	LITEFRAME_SESSION_KEYS   JSON object of kid → standard-base64 secret
 //	                         (generate with: openssl rand -base64 32)
+//	LITEFRAME_DBSC           set to 1 to offer device-bound sessions (off by default)
 //
 // Optional OAuth (omit to leave provider sign-in unconfigured):
 //
@@ -66,6 +68,7 @@ func main() {
 		Issuer:    os.Getenv("LITEFRAME_ISSUER"),
 		Keys:      keys,
 		ActiveKID: os.Getenv("LITEFRAME_ACTIVE_KID"),
+		DBSC:      os.Getenv("LITEFRAME_DBSC") == "1",
 	}
 	svc, err := auth.NewTokenService(cfg)
 	if err != nil {
@@ -86,6 +89,8 @@ func main() {
 	mux.Handle("POST /login", authn.LoginHandler())
 	mux.Handle("POST /logout", authn.LogoutHandler())
 	mux.Handle("POST /reauth", authn.ReauthHandler())
+	mux.Handle("POST "+auth.DBSCRegisterPath, authn.DBSCRegisterHandler())
+	mux.Handle("POST "+auth.DBSCRefreshPath, authn.DBSCRefreshHandler())
 	mux.Handle("GET /secret", authn.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims, ok := auth.ClaimsFromContext(r.Context())
 		if !ok {

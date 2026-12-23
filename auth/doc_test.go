@@ -14,8 +14,9 @@ func TestPackageCommentRemainingCapabilities(t *testing.T) {
 	src := string(data)
 	for _, want := range []string{
 		"malware on the user's device",
-		"stolen cookie",
-		"device binding",
+		"Malware present at sign-in may",
+		"defeat device binding",
+		"stolen cookie works until rotation, timeout, or",
 		"does not claim to be secure",
 		"SecurityHeaders",
 		"html/template",
