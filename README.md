@@ -29,7 +29,8 @@ Keep the output in the host app's secret store or environment. Do not paste it i
 ## Example wiring
 
 `example/main.go` constructs `TokenService`, an in-memory session store,
-`Protect` (cross-origin protection around the whole mux), `RequireLogin`,
+`Protect` (cross-origin protection and SecurityHeaders around the whole
+mux), `RequireLogin`,
 `RequireRecentAuth` on a stub `/settings/email`, POST `/login`, `/logout`,
 and `/reauth`, GET `/sessions`, and optional Google/Microsoft OAuth from:
 
@@ -66,7 +67,40 @@ values. Hosts implement `PasswordVerifier` and `Notifier`, and render
 `/login` and `/reauth`; liteframe does not ship those pages or a user table.
 
 The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
-no `Domain`). Wrap the application with `auth.Protect`; enable HSTS in
-production via `Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
+no `Domain`). Wrap the application with `auth.Protect` (that wrapper
+also sets SecurityHeaders); enable HSTS in production via
+`Config.EnableHSTS` / `OriginConfig.EnableHSTS`. Do not call
 `AddInsecureBypassPattern`. Protected handlers read IDs from
-`ClaimsFromContext`, never from query or form.
+`ClaimsFromContext`, never from query or form. Tenant data access takes
+`auth.AccountScope` from `ScopeFromContext` (validated claims only) and
+includes the account id in the lookup itself. Another tenant's id is 404,
+never 403.
+
+## Script-injection protection (host duties)
+
+liteframe ships `SecurityHeaders` (CSP and related headers) and
+`HTMXConfigMeta()` for the host base layout. It does **not** ship a
+stylesheet, Alpine, or HTMX JavaScript. Hosts must follow the CSP:
+move inline scripts into files served from `'self'`. Do not loosen
+`script-src` or `style-src`, and do not add script nonces (HTMX can
+copy nonces onto injected markup).
+
+Put `.htmx-indicator` rules in the **host** stylesheet (`style-src
+'self'`). Use Alpine's `@alpinejs/csp` build and register `Alpine.data`
+in a file, not inline. Render user-supplied text with Go `html/template`
+only; never pass user content through `template.HTML`, `template.JS`,
+`template.URL`, or `template.HTMLAttr`. liteframe does not add an HTML
+sanitizer; that is a host duty for any user HTML the host chooses to
+render.
+
+Copy `auth.HTMXConfigMeta()` into the base layout as a static HTML
+snippet (`historyCacheSize` is 0, `allowEval` and `allowScriptTags` are
+false, `selfRequestsOnly` is true). Do not interpolate it through
+`html/template` default escaping, which would render the tag as text.
+
+### Outstanding browser tests
+
+Real-Chrome checks (injected `<script>`, `hx-on` handlers, Back after
+logout with HTMX history disabled) are host-level. This library does
+not add `chromedp` or run those tests. Hosts should cover them in their
+own browser suite.

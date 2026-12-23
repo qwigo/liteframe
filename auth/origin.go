@@ -32,13 +32,15 @@ func (c Config) OriginConfig() OriginConfig {
 	}
 }
 
-// Protect wraps next with http.NewCrossOriginProtection. Trusted origins
-// come only from cfg.TrustedOrigins. There is no insecure bypass pattern.
-// An invalid TrustedOrigins entry returns an error so the process does not
-// start with a half-configured wrapper.
+// Protect wraps next with http.NewCrossOriginProtection and SecurityHeaders.
+// Trusted origins come only from cfg.TrustedOrigins. There is no insecure
+// bypass pattern. An invalid TrustedOrigins entry returns an error so the
+// process does not start with a half-configured wrapper.
 //
+// SecurityHeaders runs outside CrossOriginProtection so CSP and related
+// headers are present on every response, including 403 rejections.
 // When EnableHSTS is true, every response, including 403 rejections,
-// includes Strict-Transport-Security.
+// also includes Strict-Transport-Security.
 func Protect(next http.Handler, cfg OriginConfig) (http.Handler, error) {
 	cop := http.NewCrossOriginProtection()
 	for _, origin := range cfg.TrustedOrigins {
@@ -46,7 +48,7 @@ func Protect(next http.Handler, cfg OriginConfig) (http.Handler, error) {
 			return nil, fmt.Errorf("auth: trusted origin %q: %w", origin, err)
 		}
 	}
-	inner := cop.Handler(next)
+	inner := SecurityHeaders(cop.Handler(next))
 	if !cfg.EnableHSTS {
 		return inner, nil
 	}
