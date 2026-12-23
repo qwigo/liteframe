@@ -5,9 +5,18 @@ import (
 	"time"
 )
 
-// SessionCookieName is the session JWT cookie. The __Host- prefix makes
-// browsers reject it unless it is Secure, Path=/, and has no Domain.
-const SessionCookieName = "__Host-session"
+const (
+	// SessionCookieName is the session JWT cookie. The __Host- prefix makes
+	// browsers reject it unless it is Secure, Path=/, and has no Domain.
+	SessionCookieName = "__Host-session"
+	// BoundCookieName is the device-bound JWT cookie. Same __Host- rules
+	// as SessionCookieName, plus Max-Age 600 (10 minutes).
+	BoundCookieName = "__Host-session-bound"
+
+	boundCookieMaxAge   = 600
+	boundTokenLifetime  = 10 * time.Minute
+	boundGracePeriod    = 30 * time.Second
+)
 
 // SetSessionCookie writes the session JWT as SessionCookieName.
 // sameSite is SameSiteStrict for password login and SameSiteLax for OAuth
@@ -77,4 +86,16 @@ func readHostCookie(r *http.Request, name string) (string, bool) {
 		return "", false
 	}
 	return cookies[0].Value, true
+}
+
+// SetBoundCookie writes the session-bound JWT as BoundCookieName with
+// Max-Age 600, SameSite=Strict, Secure, HttpOnly, Path=/, and no Domain.
+func SetBoundCookie(w http.ResponseWriter, value string) {
+	http.SetCookie(w, hostCookie(BoundCookieName, value, http.SameSiteStrictMode, boundCookieMaxAge, time.Time{}))
+}
+
+// ReadBoundCookie returns the BoundCookieName value. ok is false when
+// the cookie is missing or more than one cookie has that name.
+func ReadBoundCookie(r *http.Request) (value string, ok bool) {
+	return readHostCookie(r, BoundCookieName)
 }

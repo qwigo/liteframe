@@ -47,6 +47,11 @@ type Config struct {
 	// EnableHSTS is copied by Config.OriginConfig for Protect. Default false;
 	// enable in production because CrossOriginProtection depends on HTTPS.
 	EnableHSTS bool
+	// DBSC enables Device Bound Session Credentials at login. Default false.
+	// When true, successful password and OAuth login send
+	// Secure-Session-Registration. Enforcement depends on a stored device
+	// key, not this flag.
+	DBSC bool
 }
 
 // TokenService signs and validates session JWTs. Construct it once at startup
@@ -59,6 +64,7 @@ type TokenService struct {
 	absolute  time.Duration
 	idle      time.Duration
 	clock     Clock
+	dbsc      bool
 }
 
 var (
@@ -122,6 +128,7 @@ func NewTokenService(cfg Config) (*TokenService, error) {
 		absolute:  cfg.AbsoluteLifetime,
 		idle:      cfg.IdleTimeout,
 		clock:     cfg.Clock,
+		dbsc:      cfg.DBSC,
 	}, nil
 }
 

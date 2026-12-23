@@ -40,7 +40,11 @@ func (s *TokenService) Sign(typ string, c Claims) (string, error) {
 	c.Issuer = s.issuer
 	c.IssuedAt = jwt.NewNumericDate(now)
 	if c.ExpiresAt == nil {
-		c.ExpiresAt = jwt.NewNumericDate(now.Add(s.absolute))
+		lifetime := s.absolute
+		if typ == TokenTypeSessionBound {
+			lifetime = boundTokenLifetime
+		}
+		c.ExpiresAt = jwt.NewNumericDate(now.Add(lifetime))
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, c)
 	tok.Header[jwt.HeaderType] = typ
