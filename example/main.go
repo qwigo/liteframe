@@ -10,6 +10,7 @@
 //	LITEFRAME_SESSION_KEYS   JSON object of kid → standard-base64 secret
 //	                         (generate with: openssl rand -base64 32)
 //	LITEFRAME_DBSC           set to 1 to offer device-bound sessions (off by default)
+//	LITEFRAME_POSTGRES_DSN   optional Postgres URL; unset keeps MemoryStore
 //
 // Optional OAuth (omit to leave provider sign-in unconfigured):
 //

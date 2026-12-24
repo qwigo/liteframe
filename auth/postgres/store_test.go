@@ -24,6 +24,10 @@ func TestOpenRejectsEmptyAndBadDSN(t *testing.T) {
 	if err == nil {
 		t.Fatal("Open empty DSN error = nil, want error")
 	}
+	_, err = Open(ctx, "  ", nil, 0, 0, nil)
+	if err == nil {
+		t.Fatal("Open whitespace DSN error = nil, want error")
+	}
 	if errors.Is(err, auth.ErrNoSession) {
 		t.Fatal("Open empty DSN must not return ErrNoSession")
 	}

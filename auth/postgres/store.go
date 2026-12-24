@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -53,6 +54,7 @@ func open(ctx context.Context, dsn, schema string, clk auth.Clock, idle, absolut
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	dsn = strings.TrimSpace(dsn)
 	if dsn == "" {
 		return nil, errDSNRequired
 	}
@@ -148,7 +150,7 @@ func (s *Store) Create(ctx context.Context, in auth.CreateSession) (string, *aut
 			rec.PublicID = rand.Text()
 			continue
 		}
-		return "", nil, errQueryFailed
+		return "", nil, mapStoreErr(err)
 	}
 	return "", nil, errQueryFailed
 }
@@ -194,15 +196,17 @@ func (s *Store) Check(ctx context.Context, plainSessionID, accountID, userID str
 	}
 	now := s.clock.Now()
 	if now.Sub(rec.LastSeenAt) >= time.Minute {
-		_, err := s.pool.Exec(ctx, `
+		tag, err := s.pool.Exec(ctx, `
 			UPDATE sessions
 			SET last_seen_at = $2
 			WHERE id_hash = $1 AND last_seen_at <= $3
 		`, hash[:], now, now.Add(-time.Minute))
 		if err != nil {
-			return nil, errQueryFailed
+			return nil, mapStoreErr(err)
 		}
-		rec.LastSeenAt = now
+		if tag.RowsAffected() > 0 {
+			rec.LastSeenAt = now
+		}
 	}
 	return rec, nil
 }
@@ -228,20 +232,14 @@ func (s *Store) loadLive(ctx context.Context, hash [32]byte, accountID, userID s
 func (s *Store) load(ctx context.Context, hash [32]byte) (*auth.Session, error) {
 	rec, err := scanSession(s.pool.QueryRow(ctx, selectSessionSQL, hash[:]))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, auth.ErrNoSession
-		}
-		if errors.Is(err, auth.ErrNoSession) {
-			return nil, err
-		}
-		return nil, errQueryFailed
+		return nil, mapStoreErr(err)
 	}
 	return rec, nil
 }
 
 func (s *Store) deleteHash(ctx context.Context, hash [32]byte) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, hash[:]); err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
 }
@@ -269,7 +267,7 @@ func (s *Store) RevokeByPublicID(ctx context.Context, accountID, userID, publicI
 		WHERE public_id = $1 AND account_id = $2 AND user_id = $3
 	`, publicID, accountID, userID)
 	if err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
 }
@@ -283,7 +281,7 @@ func (s *Store) RevokeAllForUser(ctx context.Context, accountID, userID string) 
 		DELETE FROM sessions WHERE account_id = $1 AND user_id = $2
 	`, accountID, userID)
 	if err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
 }
@@ -300,7 +298,7 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 		WHERE account_id = $1 AND user_id = $2
 	`, accountID, userID)
 	if err != nil {
-		return nil, errQueryFailed
+		return nil, mapStoreErr(err)
 	}
 	defer rows.Close()
 
@@ -317,7 +315,7 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 			pubkey     []byte
 		)
 		if err := rows.Scan(&idHash, &publicID, &createdAt, &lastSeenAt, &userAgent, &pubkey); err != nil {
-			return nil, errQueryFailed
+			return nil, mapStoreErr(err)
 		}
 		rec := &auth.Session{CreatedAt: createdAt, LastSeenAt: lastSeenAt}
 		if sessionTimedOut(rec, now, s.idle, s.absolute) {
@@ -333,11 +331,11 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, errQueryFailed
+		return nil, mapStoreErr(err)
 	}
 	for _, h := range expired {
 		if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, h); err != nil {
-			return nil, errQueryFailed
+			return nil, mapStoreErr(err)
 		}
 	}
 	if out == nil {
@@ -591,7 +589,7 @@ func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey
 		WHERE id_hash = $1 AND device_pubkey IS NULL
 	`, hash[:], publicKey, now, id)
 	if err != nil {
-		return "", errQueryFailed
+		return "", mapStoreErr(err)
 	}
 	if tag.RowsAffected() == 0 {
 		if err := commit(ctx, tx, &committed); err != nil {
@@ -608,14 +606,14 @@ func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey
 func (s *Store) begin(ctx context.Context) (pgx.Tx, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, errQueryFailed
+		return nil, mapStoreErr(err)
 	}
 	return tx, nil
 }
 
 func commit(ctx context.Context, tx pgx.Tx, committed *bool) error {
 	if err := tx.Commit(ctx); err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	*committed = true
 	return nil
@@ -624,20 +622,14 @@ func commit(ctx context.Context, tx pgx.Tx, committed *bool) error {
 func (s *Store) loadForUpdate(ctx context.Context, tx pgx.Tx, hash [32]byte) (*auth.Session, error) {
 	rec, err := scanSession(tx.QueryRow(ctx, selectSessionSQL+` FOR UPDATE`, hash[:]))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, auth.ErrNoSession
-		}
-		if errors.Is(err, auth.ErrNoSession) {
-			return nil, err
-		}
-		return nil, errQueryFailed
+		return nil, mapStoreErr(err)
 	}
 	return rec, nil
 }
 
 func deleteHashTx(ctx context.Context, tx pgx.Tx, hash [32]byte) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, hash[:]); err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
 }
@@ -658,7 +650,7 @@ func updateRotationTx(ctx context.Context, tx pgx.Tx, rec *auth.Session) error {
 	`, rec.IDHash[:], rec.Rotation.CurrentID, rec.Rotation.CurrentAt,
 		rec.Rotation.PreviousID, previousUntil, rec.Rotation.PendingID)
 	if err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
 }
@@ -669,9 +661,22 @@ func updateChallengesTx(ctx context.Context, tx pgx.Tx, hash [32]byte, challenge
 		return errQueryFailed
 	}
 	if _, err := tx.Exec(ctx, `UPDATE sessions SET challenges = $2 WHERE id_hash = $1`, hash[:], raw); err != nil {
-		return errQueryFailed
+		return mapStoreErr(err)
 	}
 	return nil
+}
+
+func mapStoreErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return auth.ErrNoSession
+	}
+	return errQueryFailed
 }
 
 func pruneChallenges(in []auth.DeviceChallenge, now time.Time) []auth.DeviceChallenge {

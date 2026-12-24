@@ -90,6 +90,7 @@ func TestSchemaHasRequiredColumns(t *testing.T) {
 		"created_at", "last_seen_at", "last_full_sign_in_at",
 		"current_rid", "current_rid_at", "previous_rid", "previous_rid_until", "pending_rid",
 		"device_pubkey", "device_bound_at", "device_session_identifier", "challenges",
+		"user_agent",
 	}
 	for _, col := range required {
 		var n int
