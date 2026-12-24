@@ -47,6 +47,18 @@ func TestSecurityHeadersExactValues(t *testing.T) {
 	assertSecurityHeaders(t, rec)
 }
 
+func TestSecurityHeadersPinsAgainstHandlerOverwrite(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src *")
+		w.Header().Del("X-Content-Type-Options")
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+	rec := httptest.NewRecorder()
+	SecurityHeaders(inner).ServeHTTP(rec, req)
+	assertSecurityHeaders(t, rec)
+}
+
 func TestLoginErrorResponseHasCSP(t *testing.T) {
 	a, _ := testAuth(t, nil)
 	a.Verifier = &stubVerifier{err: ErrInvalidCredentials}

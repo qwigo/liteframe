@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -243,6 +244,60 @@ func TestLoginForgedXFFIgnored(t *testing.T) {
 	}
 }
 
+func TestLoginConcurrentFailuresRespectAccountLimit(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, _ := testAuth(t, clock)
+	a.Verifier = &stubVerifier{err: ErrInvalidCredentials}
+	a.Limiter = NewMemoryLimiter(clock, 0)
+	a.MaxPasswordHash = 64
+
+	const n = 40
+	codes := make([]int, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			a.LoginHandler().ServeHTTP(rec, loginRequest("/", "burst@example.test", "wrong"))
+			codes[i] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+
+	var n401 int
+	for _, c := range codes {
+		if c == http.StatusUnauthorized {
+			n401++
+		}
+	}
+	if n401 > AccountFailureLimit {
+		t.Fatalf("concurrent 401s = %d, want at most %d", n401, AccountFailureLimit)
+	}
+}
+
+func TestLoginSuccessReleasesLimiterReservation(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	a, _ := testAuth(t, clock)
+	a.Verifier = &stubVerifier{accountID: "acct_1", userID: "user_1"}
+	a.Limiter = NewMemoryLimiter(clock, 0)
+	for i := 0; i < AccountFailureLimit; i++ {
+		rec := httptest.NewRecorder()
+		a.LoginHandler().ServeHTTP(rec, loginRequest("/", "ok@example.test", "pw"))
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("success %d status = %d, want 303", i+1, rec.Code)
+		}
+	}
+	a.Verifier = &stubVerifier{err: ErrInvalidCredentials}
+	rec := httptest.NewRecorder()
+	a.LoginHandler().ServeHTTP(rec, loginRequest("/", "ok@example.test", "wrong"))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("first failure after successes status = %d, want 401", rec.Code)
+	}
+}
+
 func TestLogoutPOSTRevokes(t *testing.T) {
 	a, store := testAuth(t, nil)
 	plain, token := issueSession(t, a, store, "acct_1", "user_1")
@@ -267,6 +322,22 @@ func TestLogoutPOSTRevokes(t *testing.T) {
 	}
 	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); !errors.Is(err, ErrNoSession) {
 		t.Fatalf("Check after logout = %v, want ErrNoSession", err)
+	}
+}
+
+func TestLogoutDuplicateCookiesRevoke(t *testing.T) {
+	a, store := testAuth(t, nil)
+	plain, token := issueSession(t, a, store, "acct_1", "user_1")
+	req := httptest.NewRequest(http.MethodPost, "https://example.test/logout", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	a.LogoutHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", rec.Code)
+	}
+	if _, err := store.Check(context.Background(), plain, "acct_1", "user_1"); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("duplicate-cookie logout left session live: %v", err)
 	}
 }
 

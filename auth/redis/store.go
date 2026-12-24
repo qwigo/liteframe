@@ -544,7 +544,9 @@ func (s *Store) sessionKey(hash [32]byte) string {
 }
 
 func (s *Store) userKey(accountID, userID string) string {
-	return s.prefix + ":user:" + accountID + ":" + userID
+	// Hex-encode each id so ':' (or any other byte) in account or user
+	// cannot alias another principal's index key.
+	return s.prefix + ":user:" + hex.EncodeToString([]byte(accountID)) + ":" + hex.EncodeToString([]byte(userID))
 }
 
 func (s *Store) publicIndexKey(publicID string) string {

@@ -19,6 +19,8 @@ var ErrIdentityExists = errors.New("auth: identity is already linked")
 var errIdentityPairRequired = errors.New("auth: issuer and subject are required")
 var errIdentityAccountUserRequired = errors.New("auth: account id and user id are required")
 
+var _ InvitationFlowBinder = (*MemoryInvitationStore)(nil)
+
 // IdentityLookup resolves a host account from an OpenID Connect issuer and
 // subject. Implementations MUST key only on the exact (iss, sub) pair and
 // MUST NOT look up, link, or create principals from other token claims.
@@ -101,7 +103,9 @@ type memoryInvitation struct {
 }
 
 // MemoryInvitationStore is an in-memory InvitationStore for tests.
-// Tokens are single-use and may be bound to a browser flow ID.
+// Tokens are single-use. Consume requires browserFlowID to equal the
+// bound FlowID. An invitation issued with an empty flow ID is unbound
+// until BindFlow; Consume then rejects a mismatched or empty browserFlowID.
 type MemoryInvitationStore struct {
 	mu    sync.Mutex
 	clock Clock
@@ -116,8 +120,8 @@ func NewMemoryInvitationStore(clock Clock) *MemoryInvitationStore {
 	return &MemoryInvitationStore{clock: clock, items: make(map[string]memoryInvitation)}
 }
 
-// Issue stores a new invitation for accountID/userID. If flowID is non-empty,
-// Consume must present that same browser flow ID.
+// Issue stores a new invitation for accountID/userID. Consume must present
+// the same browser flow ID. An empty flowID stays unbound until BindFlow.
 func (s *MemoryInvitationStore) Issue(accountID, userID string, ttl time.Duration, flowID string) string {
 	token := rand.Text()
 	now := s.clock.Now()
@@ -147,10 +151,30 @@ func (s *MemoryInvitationStore) Consume(ctx context.Context, token, browserFlowI
 	if !ok || inv.Used || (!inv.ExpiresAt.IsZero() && !s.clock.Now().Before(inv.ExpiresAt)) {
 		return "", "", ErrInvitationInvalid
 	}
-	if inv.FlowID != "" && inv.FlowID != browserFlowID {
+	if browserFlowID == "" || inv.FlowID != browserFlowID {
 		return "", "", ErrInvitationInvalid
 	}
 	inv.Used = true
 	s.items[token] = inv
 	return inv.AccountID, inv.UserID, nil
+}
+
+// BindFlow attaches token to a browser OAuth flow ID. Empty flowID, unknown
+// or used tokens, and tokens already bound to a different flow fail.
+func (s *MemoryInvitationStore) BindFlow(token, flowID string) error {
+	if s == nil || token == "" || flowID == "" {
+		return ErrInvitationInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	inv, ok := s.items[token]
+	if !ok || inv.Used || (!inv.ExpiresAt.IsZero() && !s.clock.Now().Before(inv.ExpiresAt)) {
+		return ErrInvitationInvalid
+	}
+	if inv.FlowID != "" && inv.FlowID != flowID {
+		return ErrInvitationInvalid
+	}
+	inv.FlowID = flowID
+	s.items[token] = inv
+	return nil
 }

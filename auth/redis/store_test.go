@@ -536,6 +536,50 @@ func TestCheckFailClosed(t *testing.T) {
 	}
 }
 
+func TestUserKeyColonPairsDoNotCollide(t *testing.T) {
+	s := &Store{prefix: "lf"}
+	pairs := [][2]string{
+		{"a:b", "c"},
+		{"a", "b:c"},
+		{"ab", "c"},
+		{"a", "bc"},
+		{"a:b:c", "d"},
+		{"a", "b:c:d"},
+	}
+	seen := make(map[string][2]string)
+	for _, p := range pairs {
+		k := s.userKey(p[0], p[1])
+		if prev, ok := seen[k]; ok {
+			t.Fatalf("userKey(%q, %q) = userKey(%q, %q) = %q", p[0], p[1], prev[0], prev[1], k)
+		}
+		seen[k] = p
+	}
+}
+
+func TestRevokeAllForUserColonIDsDoNotCollide(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	plainA, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a:b", UserID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainB, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a", UserID: "b:c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeAllForUser(ctx, "a:b", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Check(ctx, plainA, "a:b", "c"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("A still live: %v", err)
+	}
+	if _, err := store.Check(ctx, plainB, "a", "b:c"); err != nil {
+		t.Fatalf("B revoked via colon-colliding user index: %v", err)
+	}
+}
+
 func TestCreateRejectsEmptyIDs(t *testing.T) {
 	ctx := context.Background()
 	clock := &auth.FakeClock{}

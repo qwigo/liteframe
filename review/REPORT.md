@@ -286,6 +286,27 @@ A host `Logf` / `slog` handler could still print request dumps; that is outside 
 
 ---
 
+## Fixer notes (commit 5)
+
+Not a re-review. The findings above are unchanged. This section records what the fixer did. It does not claim the code is complete beyond these changes.
+
+| ID | Action |
+|---|---|
+| F1 | **Fixed.** Redis `userKey` hex-encodes account and user ids. Regression: `TestUserKeyColonPairsDoNotCollide`, `TestRevokeAllForUserColonIDsDoNotCollide`. |
+| F2 | **Fixed.** `Allow` reserves a slot; `Record` consumes it; `Release` drops it on success / non-credential failure. Login and reauth release when IP is limited after account Allow, and on 503. Regression: `TestLoginConcurrentFailuresRespectAccountLimit`, `TestMemoryLimiterConcurrentAllowRespectsLimit`, `TestLoginSuccessReleasesLimiterReservation`. |
+| F3 | **Fixed.** Logout validates and revokes every distinct session cookie, not only `len==1`. Regression: `TestLogoutDuplicateCookiesRevoke`. |
+| F4 | **Fixed.** `Consume` requires an exact `FlowID` match (empty is not a wildcard). `BindFlow` attaches an issued token to the OAuth start `tx` id. Regression: `TestMemoryInvitationConsumeRequiresBoundFlow`. |
+| F5 | **Not fixed (justified).** `normalizeEmail` is `ToLower`+`TrimSpace` only. Plus-aliases are a property of some mailbox providers (for example Gmail), not of RFC 5321 local-parts. Hosts that treat `user` and `user+tag` as the same mailbox must normalize in `PasswordVerifier` before login, or key the limiter themselves. The IP bucket (100/15 min) still applies. `TestFinding_EmailAliasBypassesAccountBucket` is expected to keep failing. |
+| F6 | **Not fixed (host duty).** `Authenticator.Limiter == nil` is documented to allow every attempt (tests). Production hosts must set a limiter (`middleware.go` comment; `example/main.go` sets `NewMemoryLimiter`). Fail-closed on nil would change the documented zero value. `TestPoC_NilLimiterAllowsUnlimitedFailures` documents this. |
+| F7 | **Not fixed (host duty / documented gap).** `MemoryLimiter` and `MemoryFlowStore` are process-local. Doc already says production multi-process hosts need a shared limiter (Redis limiter is a documented gap). This package does not add a new limiter backend or a new runtime dependency. Hosts that run more than one process must share counters and unfinished OAuth flows themselves. |
+| F8 | **Fixed.** `SecurityHeaders` re-applies CSP (and the other headers it sets) on write so a later `Header().Set` cannot loosen them. Regression: `TestSecurityHeadersPinsAgainstHandlerOverwrite`. |
+| F9 | **Not fixed (host duty).** `auth/postgres/schema.sql` already states RLS is a host duty: enabling RLS with `current_setting('app.account_id')` would break library queries unless the host SETs that GUC on every connection. Hosts that want RLS must enable it and set the GUC on pooled connections. Library queries still filter `account_id` in Go. |
+| F10 | **Not fixed (documented design).** Memory limiter, flow, invitation, and pending-link maps are for tests and single-process development. There is no public cap. Hosts that need bounded, shared state use Redis/Postgres for sessions (F7 for limiter/flows). Adding an eviction policy here would change lockout behavior. |
+| F11 | **Not fixed (documented design).** Spec/plans mount OAuth start and callback as GET (IdP redirect and link navigation). Login, logout, reauth, and DBSC register/refresh already reject GET. Callback still requires the tx cookie, PKCE, state, and nonce. Prefetch of `/start` can create a flow; per-IP flow limits still apply. Changing these to POST would break IdP redirect URIs. |
+| F12 | **Not fixed (host duty).** `LinkHandler` documents that hosts must wrap it with `RequireLogin` and `RequireRecentAuth`. The bare handler is unauthenticated (`writeUnauthenticated`) and does not enforce recent sign-in by design so hosts compose the wrappers. `example/main.go` wraps it. A host that mounts it bare skips recent-auth. |
+
+---
+
 ## Severity counts
 
 | Severity | Count | IDs |
@@ -304,7 +325,7 @@ A host `Logf` / `slog` handler could still print request dumps; that is outside 
 - **Secrets in logs:** Library `Event` / logout / OAuth fail paths reviewed; tokens and session IDs not passed. Host `http.Server` error logs and reverse proxies were not reviewed.
 - **Races across processes:** Memory store, MemoryLimiter, MemoryFlowStore, MemoryInvitationStore, `pendingLinkStore` are mutex-only. Redis `CompareRotation` / `ConsumeChallenge` use Lua; not re-proven here beyond the public Create/Check/Revoke PoC. The Redis user-index collision (F1) is a cross-key integrity bug, not a race.
 - **Unsafe template types:** Library does not render login HTML. `HTMXConfigMeta` returns a string meant to be copied as `template.HTML` (`auth/headers.go:27–33`). Host misuse of `template.HTML` for user content is out of scope.
-- **Unbounded memory / input:** F10; JWT size capped at 4096; `SafeNext` capped at 2048; password hashing semaphore exists (`auth/login.go:26–37`) but does not close the Allow/Record race (F2).
+- **Unbounded memory / input:** F10; JWT size capped at 4096; `SafeNext` capped at 2048; password hashing semaphore exists (`auth/login.go:26–37`). Commit 5 closes the Allow/Record race in `MemoryLimiter` (F2); that does not bound the maps (F10).
 
 ---
 

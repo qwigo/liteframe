@@ -7,7 +7,29 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestMemoryInvitationConsumeRequiresBoundFlow(t *testing.T) {
+	ctx := context.Background()
+	inv := NewMemoryInvitationStore(nil)
+	token := inv.Issue("acct_1", "user_1", time.Hour, "")
+	_, _, err := inv.Consume(ctx, token, "some-other-browser-flow")
+	if !errors.Is(err, ErrInvitationInvalid) {
+		t.Fatalf("Consume unbound invitation err = %v, want ErrInvitationInvalid", err)
+	}
+	if err := inv.BindFlow(token, "flow-tx-1"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = inv.Consume(ctx, token, "some-other-browser-flow")
+	if !errors.Is(err, ErrInvitationInvalid) {
+		t.Fatalf("Consume wrong flow err = %v, want ErrInvitationInvalid", err)
+	}
+	acct, user, err := inv.Consume(ctx, token, "flow-tx-1")
+	if err != nil || acct != "acct_1" || user != "user_1" {
+		t.Fatalf("Consume bound invitation = %s %s %v", acct, user, err)
+	}
+}
 
 func TestFindUnknownReturnsNotLinked(t *testing.T) {
 	ctx := context.Background()

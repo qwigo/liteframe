@@ -72,6 +72,13 @@ type InvitationStore interface {
 	Consume(ctx context.Context, token, browserFlowID string) (accountID, userID string, err error)
 }
 
+// InvitationFlowBinder binds an unused invitation to a browser OAuth
+// flow ID. StartHandler calls BindFlow when the invitations store
+// implements it so Consume can require that same ID.
+type InvitationFlowBinder interface {
+	BindFlow(token, flowID string) error
+}
+
 // ErrInvitationInvalid is returned when an invitation is missing, expired,
 // already used, or bound to a different browser.
 var ErrInvitationInvalid = errors.New("auth: invitation is invalid")
@@ -303,6 +310,15 @@ func (o *OAuth) serveStart(w http.ResponseWriter, r *http.Request) {
 		}
 		writeRateLimited(w, OAuthFlowTTL)
 		return
+	}
+	if flow.Invitation != "" {
+		if b, ok := o.invitations.(InvitationFlowBinder); ok {
+			// Bind after the flow is stored so a rejected start does not
+			// consume the invitation. A bind error (used or already bound)
+			// is left for Consume on callback so the browser sees
+			// OAuthFailedMessage, not an unlinked identity.
+			_ = b.BindFlow(flow.Invitation, plainID)
+		}
 	}
 
 	opts := []oauth2.AuthCodeOption{

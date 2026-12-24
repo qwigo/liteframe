@@ -93,16 +93,26 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if retry, ok := a.allowKey(ipk, IPFailureLimit); !ok {
+		a.releaseKey(acctKey)
 		a.logSecurity(r, EventRateLimited, claims.AccountID, claims.UserID)
 		writeRateLimited(w, retry)
 		return
 	}
+	counted := false
+	defer func() {
+		if counted {
+			return
+		}
+		a.releaseKey(acctKey)
+		a.releaseKey(ipk)
+	}()
 
 	accountID, userID, err := a.verifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, ErrInvalidCredentials) {
 			a.recordKey(acctKey, AccountFailureLimit)
 			a.recordKey(ipk, IPFailureLimit)
+			counted = true
 			a.logSecurity(r, EventSignInFailure, claims.AccountID, claims.UserID)
 			writeInvalidCredentials(w)
 			return
@@ -114,6 +124,7 @@ func (a *Authenticator) serveReauth(w http.ResponseWriter, r *http.Request) {
 		accountID != sess.AccountID || userID != sess.UserID {
 		a.recordKey(acctKey, AccountFailureLimit)
 		a.recordKey(ipk, IPFailureLimit)
+		counted = true
 		a.logSecurity(r, EventSignInFailure, claims.AccountID, claims.UserID)
 		writeInvalidCredentials(w)
 		return
