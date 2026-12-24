@@ -31,6 +31,7 @@ var (
 	errConnectFailed  = errors.New("auth/redis: connect failed")
 	errAccountUserReq = errors.New("auth: account id and user id are required")
 	errQueryFailed    = errors.New("auth/redis: query failed")
+	errPublicIDTaken  = errors.New("auth/redis: public id taken")
 )
 
 // Store is a Redis auth.Store. Session keys are hashes of the plaintext
@@ -126,10 +127,15 @@ func (s *Store) Create(ctx context.Context, in auth.CreateSession) (string, *aut
 			rec.PublicID = rand.Text()
 			continue
 		}
-		if err := s.insertSession(ctx, rec); err != nil {
-			return "", nil, err
+		err := s.insertSession(ctx, rec)
+		if err == nil {
+			return plain, cloneSession(rec), nil
 		}
-		return plain, cloneSession(rec), nil
+		if errors.Is(err, errPublicIDTaken) {
+			rec.PublicID = rand.Text()
+			continue
+		}
+		return "", nil, err
 	}
 	return "", nil, errQueryFailed
 }
@@ -139,13 +145,21 @@ func (s *Store) insertSession(ctx context.Context, rec *auth.Session) error {
 	if err != nil {
 		return errQueryFailed
 	}
-	key := s.sessionKey(rec.IDHash)
-	ttl := s.absolute
+	hashHex := hex.EncodeToString(rec.IDHash[:])
+	ttl := s.absolute.Milliseconds()
 	if ttl <= 0 {
-		ttl = defaultAbsolute
+		ttl = defaultAbsolute.Milliseconds()
 	}
-	if err := s.client.Set(ctx, key, raw, ttl).Err(); err != nil {
+	n, err := createScript.Run(ctx, s.client, []string{
+		s.sessionKey(rec.IDHash),
+		s.userKey(rec.AccountID, rec.UserID),
+		s.publicIndexKey(rec.PublicID),
+	}, raw, hashHex, ttl).Int64()
+	if err != nil {
 		return mapStoreErr(err)
+	}
+	if n == 0 {
+		return errPublicIDTaken
 	}
 	return nil
 }
@@ -195,7 +209,7 @@ func (s *Store) touchLastSeen(ctx context.Context, rec *auth.Session, now time.T
 	if err != nil {
 		return errQueryFailed
 	}
-	if err := s.client.Set(ctx, s.sessionKey(rec.IDHash), raw, s.absolute).Err(); err != nil {
+	if err := s.client.SetArgs(ctx, s.sessionKey(rec.IDHash), raw, goredis.SetArgs{KeepTTL: true}).Err(); err != nil {
 		return mapStoreErr(err)
 	}
 	return nil
@@ -232,7 +246,8 @@ func (s *Store) load(ctx context.Context, hash [32]byte) (*auth.Session, error) 
 }
 
 func (s *Store) deleteHash(ctx context.Context, hash [32]byte) error {
-	if err := s.client.Del(ctx, s.sessionKey(hash)).Err(); err != nil {
+	err := deleteScript.Run(ctx, s.client, []string{s.sessionKey(hash)}, s.prefix, hex.EncodeToString(hash[:])).Err()
+	if err != nil {
 		return mapStoreErr(err)
 	}
 	return nil
@@ -247,28 +262,74 @@ func (s *Store) Revoke(ctx context.Context, plainSessionID string) error {
 	return s.deleteHash(ctx, hashSessionID(plainSessionID))
 }
 
-// RevokeByPublicID is implemented with indexes in a later commit.
+// RevokeByPublicID deletes the session with publicID for this account/user.
+// Unknown IDs and IDs that belong to another user succeed without error.
 func (s *Store) RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errQueryFailed
+	if publicID == "" {
+		return nil
+	}
+	err := revokeByPublicScript.Run(ctx, s.client, []string{s.publicIndexKey(publicID)}, s.prefix, accountID, userID).Err()
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	return nil
 }
 
-// RevokeAllForUser is implemented with indexes in a later commit.
+// RevokeAllForUser deletes every session for the account/user pair.
 func (s *Store) RevokeAllForUser(ctx context.Context, accountID, userID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errQueryFailed
+	err := revokeAllScript.Run(ctx, s.client, []string{s.userKey(accountID, userID)}, s.prefix).Err()
+	if err != nil {
+		return mapStoreErr(err)
+	}
+	return nil
 }
 
-// ListForUser is implemented with indexes in a later commit.
+// ListForUser returns listing DTOs for the user's sessions. It never includes
+// session IDs or ID hashes. Current is left false.
 func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]auth.SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return nil, errQueryFailed
+	members, err := s.client.SMembers(ctx, s.userKey(accountID, userID)).Result()
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	now := s.clock.Now()
+	out := []auth.SessionInfo{}
+	for _, hashHex := range members {
+		hash, err := parseHashHex(hashHex)
+		if err != nil {
+			return nil, errQueryFailed
+		}
+		rec, err := s.load(ctx, hash)
+		if err != nil {
+			if errors.Is(err, auth.ErrNoSession) {
+				_ = s.client.SRem(ctx, s.userKey(accountID, userID), hashHex).Err()
+				continue
+			}
+			return nil, err
+		}
+		if sessionTimedOut(rec, now, s.idle, s.absolute) {
+			if err := s.deleteHash(ctx, hash); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		out = append(out, auth.SessionInfo{
+			PublicID:    rec.PublicID,
+			CreatedAt:   rec.CreatedAt,
+			LastSeenAt:  rec.LastSeenAt,
+			UserAgent:   rec.UserAgent,
+			DeviceBound: len(rec.Device.PublicKey) > 0,
+		})
+	}
+	return out, nil
 }
 
 // CompareRotation is implemented with Lua in a later commit.
@@ -305,6 +366,24 @@ func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey
 
 func (s *Store) sessionKey(hash [32]byte) string {
 	return s.prefix + ":session:" + hex.EncodeToString(hash[:])
+}
+
+func (s *Store) userKey(accountID, userID string) string {
+	return s.prefix + ":user:" + accountID + ":" + userID
+}
+
+func (s *Store) publicIndexKey(publicID string) string {
+	return s.prefix + ":public:" + publicID
+}
+
+func parseHashHex(s string) ([32]byte, error) {
+	var hash [32]byte
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != sha256.Size {
+		return hash, errQueryFailed
+	}
+	copy(hash[:], b)
+	return hash, nil
 }
 
 func mapStoreErr(err error) error {

@@ -148,6 +148,89 @@ func TestCreateKeysDoNotContainPlainSessionID(t *testing.T) {
 	}
 }
 
+func TestRevokeAllAndList(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+
+	a1, recA1, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, recA2, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	infos, err := store.ListForUser(ctx, "acct_1", "user_a")
+	if err != nil {
+		t.Fatalf("ListForUser() error = %v", err)
+	}
+	if len(infos) != 2 {
+		t.Fatalf("ListForUser() len = %d, want 2", len(infos))
+	}
+	seen := map[string]bool{recA1.PublicID: false, recA2.PublicID: false}
+	for _, info := range infos {
+		if _, ok := seen[info.PublicID]; !ok {
+			t.Fatalf("unexpected public ID %q", info.PublicID)
+		}
+		seen[info.PublicID] = true
+		dump := fmt.Sprintf("%#v", info)
+		for _, secret := range []string{a1, a2} {
+			if secret != "" && strings.Contains(dump, secret) {
+				t.Fatalf("SessionInfo %#v contains session ID", info)
+			}
+		}
+	}
+
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_a", recA1.PublicID); err != nil {
+		t.Fatalf("RevokeByPublicID(A1) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a1, "acct_1", "user_a"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check(revoked A1 by public ID) error = %v, want ErrNoSession", err)
+	}
+	if err := store.RevokeByPublicID(ctx, "acct_1", "user_b", recA2.PublicID); err != nil {
+		t.Fatalf("cross-user RevokeByPublicID error = %v", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); err != nil {
+		t.Fatalf("A2 revoked by user_b public ID: %v", err)
+	}
+
+	if err := store.RevokeAllForUser(ctx, "acct_1", "user_a"); err != nil {
+		t.Fatalf("RevokeAllForUser(A) error = %v", err)
+	}
+	if _, err := store.Check(ctx, a2, "acct_1", "user_a"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("Check(A2 after sign-out-everywhere) error = %v, want ErrNoSession", err)
+	}
+	if _, err := store.Check(ctx, b1, "acct_1", "user_b"); err != nil {
+		t.Fatalf("Check(B1 after A's sign-out-everywhere) error = %v, want nil", err)
+	}
+}
+
+func TestListOmitsExpired(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	store := openTestStore(t, clock, time.Hour, 12*time.Hour, nil)
+	if _, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour + time.Second)
+	infos, err := store.ListForUser(ctx, "acct_1", "user_1")
+	if err != nil {
+		t.Fatalf("ListForUser() error = %v", err)
+	}
+	if len(infos) != 0 {
+		t.Fatalf("ListForUser after idle timeout len = %d, want 0", len(infos))
+	}
+}
+
 func TestCreateRejectsEmptyIDs(t *testing.T) {
 	ctx := context.Background()
 	clock := &auth.FakeClock{}
