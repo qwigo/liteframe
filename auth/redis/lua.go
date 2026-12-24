@@ -254,3 +254,20 @@ rec.device_session_identifier = ARGV[7]
 save_session(KEYS[1], rec)
 return {'ok', ARGV[7]}
 `)
+
+// lastSeenScript bumps last_seen_at_ms only when it is at least a minute old.
+var lastSeenScript = goredis.NewScript(luaSaveKeepTTL + `
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return {'missing'}
+end
+local rec = cjson.decode(raw)
+local now = tonumber(ARGV[1])
+local last = tonumber(rec.last_seen_at_ms) or 0
+if (now - last) >= 60000 then
+  rec.last_seen_at_ms = now
+  save_session(KEYS[1], rec)
+  return {'updated', ARGV[1]}
+end
+return {'unchanged', tostring(last)}
+`)

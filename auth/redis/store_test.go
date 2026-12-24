@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/qwigo/liteframe/auth"
+	"github.com/qwigo/liteframe/auth/storetest"
 )
 
 var _ auth.Store = (*Store)(nil)
@@ -379,6 +380,156 @@ func TestBindDeviceRefusesReplace(t *testing.T) {
 	}
 	if got.Device.Identifier != id {
 		t.Fatalf("identifier changed: %q vs %q", got.Device.Identifier, id)
+	}
+}
+
+type stubStatus struct {
+	disabled bool
+	err      error
+}
+
+func (s stubStatus) Disabled(ctx context.Context, accountID, userID string) (bool, error) {
+	return s.disabled, s.err
+}
+
+func TestCheckTimeoutsLastSeenDisabled(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+
+	t.Run("idle timeout", func(t *testing.T) {
+		clock := &auth.FakeClock{}
+		clock.Set(t0)
+		store := openTestStore(t, clock, time.Hour, 12*time.Hour, nil)
+		id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Hour + time.Second)
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, auth.ErrNoSession) {
+			t.Fatalf("Check after idle timeout error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("absolute timeout", func(t *testing.T) {
+		clock := &auth.FakeClock{}
+		clock.Set(t0)
+		store := openTestStore(t, clock, 24*time.Hour, 12*time.Hour, nil)
+		id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(12*time.Hour + time.Second)
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, auth.ErrNoSession) {
+			t.Fatalf("Check after absolute timeout error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("disabled principal", func(t *testing.T) {
+		clock := &auth.FakeClock{}
+		clock.Set(t0)
+		store := openTestStore(t, clock, 0, 0, stubStatus{disabled: true})
+		id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if !errors.Is(err, auth.ErrNoSession) {
+			t.Fatalf("Check(disabled) error = %v, want ErrNoSession", err)
+		}
+	})
+
+	t.Run("status checker error is not ErrNoSession", func(t *testing.T) {
+		clock := &auth.FakeClock{}
+		clock.Set(t0)
+		boom := errors.New("status boom")
+		store := openTestStore(t, clock, 0, 0, stubStatus{err: boom})
+		id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = store.Check(ctx, id, "acct_1", "user_1")
+		if err == nil {
+			t.Fatal("Check() error = nil, want status checker error")
+		}
+		if errors.Is(err, auth.ErrNoSession) {
+			t.Fatal("status checker error must not be converted to ErrNoSession")
+		}
+		if !errors.Is(err, boom) {
+			t.Fatalf("Check() error = %v, want status boom", err)
+		}
+	})
+}
+
+func TestLastSeenThrottle(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	store := openTestStore(t, clock, 0, 0, nil)
+	id, rec, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.LastSeenAt.Equal(t0) {
+		t.Fatalf("Create last-seen = %v, want %v", rec.LastSeenAt, t0)
+	}
+
+	clock.Advance(30 * time.Second)
+	got, err := store.Check(ctx, id, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastSeenAt.Equal(t0) {
+		t.Fatalf("last-seen after 30s = %v, want unchanged %v", got.LastSeenAt, t0)
+	}
+
+	clock.Advance(31 * time.Second)
+	got, err = store.Check(ctx, id, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clock.Now()
+	if !got.LastSeenAt.Equal(now) {
+		t.Fatalf("last-seen after 61s = %v, want %v", got.LastSeenAt, now)
+	}
+}
+
+func TestStoreContract(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) auth.Store {
+		t.Helper()
+		return openTestStore(t, clk, idle, absolute, status)
+	})
+}
+
+func TestCheckFailClosed(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.Check(canceled, id, "acct_1", "user_1")
+	if err == nil {
+		t.Fatal("Check(canceled) error = nil, want context error")
+	}
+	if errors.Is(err, auth.ErrNoSession) {
+		t.Fatal("canceled context must not be converted to ErrNoSession")
+	}
+
+	store.Close()
+	_, err = store.Check(ctx, id, "acct_1", "user_1")
+	if err == nil {
+		t.Fatal("Check after Close() error = nil, want a store error")
+	}
+	if errors.Is(err, auth.ErrNoSession) {
+		t.Fatal("closed client must not be converted to ErrNoSession")
 	}
 }
 

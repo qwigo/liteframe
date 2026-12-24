@@ -202,19 +202,24 @@ func (s *Store) Check(ctx context.Context, plainSessionID, accountID, userID str
 }
 
 func (s *Store) touchLastSeen(ctx context.Context, rec *auth.Session, now time.Time) error {
-	cutoff := now.Add(-time.Minute)
-	if rec.LastSeenAt.After(cutoff) {
-		return nil
-	}
-	rec.LastSeenAt = now
-	raw, err := json.Marshal(toStored(rec))
+	out, err := s.evalStrings(ctx, lastSeenScript, []string{s.sessionKey(rec.IDHash)}, now.UnixMilli())
 	if err != nil {
+		return err
+	}
+	if len(out) < 1 {
 		return errQueryFailed
 	}
-	if err := s.client.SetArgs(ctx, s.sessionKey(rec.IDHash), raw, goredis.SetArgs{KeepTTL: true}).Err(); err != nil {
-		return mapStoreErr(err)
+	switch out[0] {
+	case "missing":
+		return auth.ErrNoSession
+	case "updated":
+		rec.LastSeenAt = now
+		return nil
+	case "unchanged":
+		return nil
+	default:
+		return errQueryFailed
 	}
-	return nil
 }
 
 func (s *Store) loadLive(ctx context.Context, hash [32]byte, accountID, userID string) (*auth.Session, error) {
