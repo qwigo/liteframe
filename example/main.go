@@ -10,7 +10,8 @@
 //	LITEFRAME_SESSION_KEYS   JSON object of kid → standard-base64 secret
 //	                         (generate with: openssl rand -base64 32)
 //	LITEFRAME_DBSC           set to 1 to offer device-bound sessions (off by default)
-//	LITEFRAME_POSTGRES_DSN   optional Postgres URL; unset keeps MemoryStore
+//	LITEFRAME_REDIS_URL      optional Redis URL; selected before Postgres
+//	LITEFRAME_POSTGRES_DSN   optional Postgres URL; used when Redis URL is unset
 //
 // Optional OAuth (omit to leave provider sign-in unconfigured):
 //
@@ -27,11 +28,13 @@
 // optional ID token claim; missing auth_time cannot satisfy reauth.
 //
 // MemoryStore is for tests and single-process development only. It cannot
-// provide atomicity across processes. Set LITEFRAME_POSTGRES_DSN to use
-// the Postgres store (hosts apply auth/postgres/schema.sql). Never print
-// the DSN. Redis is a later backend. MemoryLimiter is likewise in-process
-// only; production hosts that run more than one process must share
-// failed-attempt counters.
+// provide atomicity across processes. Selection order: LITEFRAME_REDIS_URL
+// selects auth/redis.Store, else LITEFRAME_POSTGRES_DSN selects
+// auth/postgres.Store (hosts apply auth/postgres/schema.sql), else
+// MemoryStore. Never print the Redis URL or Postgres DSN. Dockl can set
+// the Redis URL when it wires sessions. MemoryLimiter is likewise
+// in-process only; production hosts that run more than one process must
+// share failed-attempt counters.
 // Missing or invalid settings are fatal: the process must not start with
 // a half-configured service.
 //
@@ -61,6 +64,7 @@ import (
 
 	"github.com/qwigo/liteframe/auth"
 	"github.com/qwigo/liteframe/auth/postgres"
+	lfredis "github.com/qwigo/liteframe/auth/redis"
 )
 
 func main() {
@@ -199,6 +203,9 @@ func registerOAuth(mux *http.ServeMux, authn *auth.Authenticator) error {
 }
 
 func sessionStore(ctx context.Context) (auth.Store, error) {
+	if url := os.Getenv("LITEFRAME_REDIS_URL"); url != "" {
+		return lfredis.Open(ctx, url, nil, 0, 0, nil)
+	}
 	dsn := os.Getenv("LITEFRAME_POSTGRES_DSN")
 	if dsn == "" {
 		return auth.NewMemoryStore(nil, 0, 0, nil), nil

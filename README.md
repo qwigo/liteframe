@@ -37,7 +37,8 @@ and `/reauth`, GET `/sessions`, and optional Google/Microsoft OAuth from:
 - `LITEFRAME_ISSUER`
 - `LITEFRAME_ACTIVE_KID`
 - `LITEFRAME_SESSION_KEYS` — JSON object of key ID to standard-base64 secret
-- `LITEFRAME_POSTGRES_DSN` — optional Postgres session store (unset keeps `MemoryStore`)
+- `LITEFRAME_REDIS_URL` — optional Redis session store (selected first)
+- `LITEFRAME_POSTGRES_DSN` — optional Postgres session store (used when Redis URL is unset)
 - `LITEFRAME_PUBLIC_BASE` — public origin used as the OAuth redirect base (falls back to `LITEFRAME_ISSUER`)
 - `LITEFRAME_GOOGLE_CLIENT_ID` / `LITEFRAME_GOOGLE_CLIENT_SECRET`
 - `LITEFRAME_MICROSOFT_CLIENT_ID` / `LITEFRAME_MICROSOFT_CLIENT_SECRET` / `LITEFRAME_MICROSOFT_TENANT_ID`
@@ -63,11 +64,13 @@ pair (unique) and implement `IdentityLookup`. Anonymous OAuth does not
 create users.
 
 `MemoryStore` and `MemoryLimiter` are for tests and single-process
-development only. They are not cross-process atomic. Set
-`LITEFRAME_POSTGRES_DSN` to select `auth/postgres.Store`; hosts apply
-`auth/postgres/schema.sql`. Do not commit the DSN, passwords, or key
-values. Hosts implement `PasswordVerifier` and `Notifier`, and render
-`/login` and `/reauth`; liteframe does not ship those pages or a user table.
+development only. They are not cross-process atomic. Session store
+selection: `LITEFRAME_REDIS_URL` selects `auth/redis.Store`, else
+`LITEFRAME_POSTGRES_DSN` selects `auth/postgres.Store` (hosts apply
+`auth/postgres/schema.sql`), else `MemoryStore`. Do not commit the
+Redis URL, DSN, passwords, or key values. Hosts implement
+`PasswordVerifier` and `Notifier`, and render `/login` and `/reauth`;
+liteframe does not ship those pages or a user table.
 
 The session cookie is named `__Host-session` (`Secure`, `HttpOnly`, `Path=/`,
 no `Domain`). Wrap the application with `auth.Protect` (that wrapper

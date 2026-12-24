@@ -29,6 +29,9 @@ func TestExampleSourceHasNoSecrets(t *testing.T) {
 	if strings.Contains(src, "postgres://") {
 		t.Fatal("example source contains a Postgres URL")
 	}
+	if strings.Contains(src, "redis://") {
+		t.Fatal("example source contains a Redis URL")
+	}
 }
 
 func TestReadmeHostCSPDuties(t *testing.T) {
@@ -63,8 +66,10 @@ func TestReadmeDocumentsPostgresStore(t *testing.T) {
 	src := string(data)
 	for _, want := range []string{
 		"LITEFRAME_POSTGRES_DSN",
+		"LITEFRAME_REDIS_URL",
 		"MemoryStore",
 		"auth/postgres",
+		"auth/redis",
 	} {
 		if !strings.Contains(src, want) {
 			t.Fatalf("README.md missing %q", want)
@@ -72,6 +77,9 @@ func TestReadmeDocumentsPostgresStore(t *testing.T) {
 	}
 	if strings.Contains(src, "postgres://") {
 		t.Fatal("README.md must not contain a Postgres URL")
+	}
+	if strings.Contains(src, "redis://") {
+		t.Fatal("README.md must not contain a Redis URL")
 	}
 }
 
@@ -100,6 +108,7 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"LITEFRAME_ACTIVE_KID",
 		"LITEFRAME_SESSION_KEYS",
 		"LITEFRAME_POSTGRES_DSN",
+		"LITEFRAME_REDIS_URL",
 		"LITEFRAME_DBSC",
 		"DBSCRegisterHandler",
 		"DBSCRefreshHandler",
