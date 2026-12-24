@@ -7,9 +7,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -332,36 +334,195 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 	return out, nil
 }
 
-// CompareRotation is implemented with Lua in a later commit.
+// CompareRotation is one atomic Lua EVAL: apply spec §10, write, return.
+// Two app processes cannot both promote the same pending rid.
 func (s *Store) CompareRotation(ctx context.Context, plainSessionID, rid string) (auth.RotationOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return auth.RotationOutcome{}, err
 	}
-	return auth.RotationOutcome{}, errQueryFailed
+	hash := hashSessionID(plainSessionID)
+	now := s.clock.Now()
+	out, err := s.evalStrings(ctx, compareRotationScript, []string{s.sessionKey(hash)},
+		s.prefix,
+		hex.EncodeToString(hash[:]),
+		rid,
+		now.UnixMilli(),
+		s.idle.Milliseconds(),
+		s.absolute.Milliseconds(),
+		auth.RotationInterval.Milliseconds(),
+		auth.PreviousRIDWindow.Milliseconds(),
+		rand.Text(),
+	)
+	if err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	if len(out) < 1 {
+		return auth.RotationOutcome{}, errQueryFailed
+	}
+	switch out[0] {
+	case "no_session":
+		return auth.RotationOutcome{}, auth.ErrNoSession
+	case "reuse":
+		return auth.RotationOutcome{Status: auth.RotationReuse}, nil
+	case "accepted":
+		res := auth.RotationOutcome{Status: auth.RotationAccepted}
+		if len(out) >= 2 && out[1] == "1" {
+			res.IssuePendingToken = true
+			if len(out) >= 3 {
+				res.PendingRID = out[2]
+			}
+		}
+		return res, nil
+	default:
+		return auth.RotationOutcome{}, errQueryFailed
+	}
 }
 
-// AddChallenge is implemented with Lua in a later commit.
+// AddChallenge stores a random single-use challenge on the session.
 func (s *Store) AddChallenge(ctx context.Context, plainSessionID string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "", errQueryFailed
+	hash := hashSessionID(plainSessionID)
+	now := s.clock.Now()
+	ch := rand.Text()
+	out, err := s.evalStrings(ctx, addChallengeScript, []string{s.sessionKey(hash)},
+		s.prefix,
+		hex.EncodeToString(hash[:]),
+		ch,
+		now.UnixMilli(),
+		s.idle.Milliseconds(),
+		s.absolute.Milliseconds(),
+		challengeTTL.Milliseconds(),
+		maxChallenges,
+	)
+	if err != nil {
+		return "", err
+	}
+	if len(out) < 1 {
+		return "", errQueryFailed
+	}
+	switch out[0] {
+	case "no_session":
+		return "", auth.ErrNoSession
+	case "ok":
+		if len(out) < 2 || out[1] == "" {
+			return "", errQueryFailed
+		}
+		return out[1], nil
+	default:
+		return "", errQueryFailed
+	}
 }
 
-// ConsumeChallenge is implemented with Lua in a later commit.
+// ConsumeChallenge removes an unused, unexpired challenge. Replay and
+// expiry fail without affecting other live challenges. Two processes
+// cannot both consume the same value.
 func (s *Store) ConsumeChallenge(ctx context.Context, plainSessionID, challenge string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errQueryFailed
+	if challenge == "" {
+		return auth.ErrChallengeInvalid
+	}
+	hash := hashSessionID(plainSessionID)
+	now := s.clock.Now()
+	out, err := s.evalStrings(ctx, consumeChallengeScript, []string{s.sessionKey(hash)},
+		s.prefix,
+		hex.EncodeToString(hash[:]),
+		challenge,
+		now.UnixMilli(),
+		s.idle.Milliseconds(),
+		s.absolute.Milliseconds(),
+	)
+	if err != nil {
+		return err
+	}
+	if len(out) < 1 {
+		return errQueryFailed
+	}
+	switch out[0] {
+	case "no_session":
+		return auth.ErrNoSession
+	case "invalid":
+		return auth.ErrChallengeInvalid
+	case "ok":
+		return nil
+	default:
+		return errQueryFailed
+	}
 }
 
-// BindDevice is implemented with Lua in a later commit.
+// BindDevice stores publicKey and a new session_identifier. A second
+// call with any key fails and leaves the stored key unchanged.
 func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "", errQueryFailed
+	if len(publicKey) == 0 {
+		return "", auth.ErrDeviceKeyRequired
+	}
+	hash := hashSessionID(plainSessionID)
+	now := s.clock.Now()
+	id := rand.Text()
+	for id == plainSessionID {
+		id = rand.Text()
+	}
+	out, err := s.evalStrings(ctx, bindDeviceScript, []string{s.sessionKey(hash)},
+		s.prefix,
+		hex.EncodeToString(hash[:]),
+		base64.StdEncoding.EncodeToString(publicKey),
+		now.UnixMilli(),
+		s.idle.Milliseconds(),
+		s.absolute.Milliseconds(),
+		id,
+	)
+	if err != nil {
+		return "", err
+	}
+	if len(out) < 1 {
+		return "", errQueryFailed
+	}
+	ident := ""
+	if len(out) >= 2 {
+		ident = out[1]
+	}
+	switch out[0] {
+	case "no_session":
+		return "", auth.ErrNoSession
+	case "present":
+		return ident, auth.ErrDeviceKeyPresent
+	case "ok":
+		if ident == "" {
+			return "", errQueryFailed
+		}
+		return ident, nil
+	default:
+		return "", errQueryFailed
+	}
+}
+
+func (s *Store) evalStrings(ctx context.Context, script *goredis.Script, keys []string, args ...any) ([]string, error) {
+	res, err := script.Run(ctx, s.client, keys, args...).Slice()
+	if err != nil {
+		return nil, mapStoreErr(err)
+	}
+	out := make([]string, len(res))
+	for i, v := range res {
+		switch t := v.(type) {
+		case string:
+			out[i] = t
+		case []byte:
+			out[i] = string(t)
+		case int64:
+			out[i] = fmt.Sprintf("%d", t)
+		case nil:
+			out[i] = ""
+		default:
+			out[i] = fmt.Sprint(t)
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) sessionKey(hash [32]byte) string {

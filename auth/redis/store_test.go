@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -228,6 +229,156 @@ func TestListOmitsExpired(t *testing.T) {
 	}
 	if len(infos) != 0 {
 		t.Fatalf("ListForUser after idle timeout len = %d, want 0", len(infos))
+	}
+}
+
+func TestCompareRotationPendingPromoteRace(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	prefix := uniquePrefix(t)
+	store := openOnPrefix(t, prefix, clock, 0, 0, nil)
+
+	plain, rec, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCurrent := rec.Rotation.CurrentID
+	clock.Advance(auth.RotationInterval)
+	issued, err := store.CompareRotation(ctx, plain, oldCurrent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !issued.IssuePendingToken || issued.PendingRID == "" {
+		t.Fatalf("pending not issued: %+v", issued)
+	}
+	pending := issued.PendingRID
+
+	a := openOnPrefix(t, prefix, clock, 0, 0, nil)
+	b := openOnPrefix(t, prefix, clock, 0, 0, nil)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	type result struct {
+		out auth.RotationOutcome
+		err error
+	}
+	ch := make(chan result, 2)
+	for _, s := range []*Store{a, b} {
+		s := s
+		go func() {
+			defer wg.Done()
+			out, err := s.CompareRotation(ctx, plain, pending)
+			ch <- result{out: out, err: err}
+		}()
+	}
+	wg.Wait()
+	close(ch)
+
+	var accepted int
+	for r := range ch {
+		if r.err != nil {
+			t.Fatalf("CompareRotation race error = %v", r.err)
+		}
+		if r.out.Status == auth.RotationAccepted {
+			accepted++
+		}
+	}
+	if accepted < 1 {
+		t.Fatal("expected at least one accepted promote")
+	}
+
+	got, err := store.Check(ctx, plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending {
+		t.Fatalf("CurrentID = %q, want pending %q", got.Rotation.CurrentID, pending)
+	}
+	if got.Rotation.PendingID != "" {
+		t.Fatalf("PendingID = %q, want empty", got.Rotation.PendingID)
+	}
+	if got.Rotation.PreviousID != oldCurrent {
+		t.Fatalf("PreviousID = %q, want old current %q (double promote?)", got.Rotation.PreviousID, oldCurrent)
+	}
+}
+
+func TestConsumeChallengeRace(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	prefix := uniquePrefix(t)
+	store := openOnPrefix(t, prefix, clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := store.AddChallenge(ctx, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := openOnPrefix(t, prefix, clock, 0, 0, nil)
+	b := openOnPrefix(t, prefix, clock, 0, 0, nil)
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, s := range []*Store{a, b} {
+		s := s
+		go func() {
+			defer wg.Done()
+			errs <- s.ConsumeChallenge(ctx, plain, challenge)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var ok, fail int
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, auth.ErrChallengeInvalid):
+			fail++
+		default:
+			t.Fatalf("ConsumeChallenge race error = %v", err)
+		}
+	}
+	if ok != 1 || fail != 1 {
+		t.Fatalf("consume race ok=%d fail=%d, want 1 success and 1 ErrChallengeInvalid", ok, fail)
+	}
+}
+
+func TestBindDeviceRefusesReplace(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1 := []byte{1, 2, 3, 4}
+	id, err := store.BindDevice(ctx, plain, key1)
+	if err != nil {
+		t.Fatalf("first BindDevice error = %v", err)
+	}
+	if id == "" || id == plain {
+		t.Fatalf("identifier = %q, want a distinct non-empty value", id)
+	}
+	_, err = store.BindDevice(ctx, plain, []byte{9, 9, 9})
+	if !errors.Is(err, auth.ErrDeviceKeyPresent) {
+		t.Fatalf("second BindDevice error = %v, want ErrDeviceKeyPresent", err)
+	}
+	got, err := store.Check(ctx, plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Device.PublicKey) != string(key1) {
+		t.Fatalf("stored key replaced: %v", got.Device.PublicKey)
+	}
+	if got.Device.Identifier != id {
+		t.Fatalf("identifier changed: %q vs %q", got.Device.Identifier, id)
 	}
 }
 
