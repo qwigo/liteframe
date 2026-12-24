@@ -506,3 +506,59 @@ Not a re-review. The re-review section above is unchanged. This records what the
 | F13 | **Fixed.** `RevokeAllForUser` wipes the hex user set and the pre-hex `prefix:user:account:user` set (separate single-key EVALs). Members are deleted only when the session blob's account/user match, so a colliding pre-hex key does not sign out another principal. `ListForUser` also reads both indexes. Regression: `TestRevokeAllForUserRevokesLegacyPlainIndex`, `TestRevokeAllLegacyIndexDoesNotCrossRevokeColonPair`. |
 | F14 | **Fixed.** `deleteScript`, `revokeByPublicScript`, and `drop_session` (rotation, challenges, bind-device) SREM the hex-encoded user index (same encoding as `userKey` / Create) and also SREM the legacy plaintext key. Regression: `TestRevokeRemovesHexUserIndexMember`, `TestRevokeByPublicIDRemovesHexUserIndexMember`. |
 | F15 | **Fixed.** When the underlying writer is an `http.Hijacker`, `SecurityHeaders` wraps with `pinnedHijackWriter`, which applies pinned headers and forwards `Hijack`. A non-hijacking writer is not advertised as a Hijacker. Regression: `TestSecurityHeadersForwardsHijacker`, `TestSecurityHeadersHidesHijackerWhenInnerLacksIt`. |
+
+---
+
+## Re-review (second; F13–F15)
+
+Independent re-review of fixer commit `08cf83738bf550ad556bdd677ee6d4b1d8c60df5` on top of review commit `57538cb88177b2d78af3a16d4498ae9f4709ddc8`. Production diffs in `auth/redis/lua.go`, `auth/redis/store.go`, and `auth/headers.go` were read against the claims. Existing `auth/*_test.go` files and fixer notes were not treated as proof. This section does not claim the code is complete beyond these checks.
+
+Commands on this head (Postgres 16 + Redis 7, env names only): `go build ./...` pass; `go vet ./...` pass; `go test -race ./...` pass (`auth`, `auth/postgres`, `auth/redis`, `example`, `review`); `govulncheck ./...` (govulncheck v1.11.0, Go 1.27.5, vuln DB 2026-12-16) **No vulnerabilities found.**
+
+`go test -tags review ./review`: F13 PoC `TestFinding_RedisRevokeAllMissesLegacyPlainUserKey` **fails** with “legacy plaintext user index was consulted; this finding is gone”. F14 PoC `TestFinding_RedisRevokeLeavesHexUserIndex` **passes** (hex member removed). F15 PoC `TestFinding_SecurityHeadersHidesHijacker` **fails** with “Hijacker forwarded; this finding is gone”. F1 colon-collision PoC still **passes**. New `TestAttempt_*` checks below **pass**. F3/F4 remain inverted-fail; F5 still **fails** as an open Low. PoCs were not deleted or weakened.
+
+### F13 — Medium — **Fixed**
+
+- **Claim:** `RevokeAllForUser` also EVALs the pre-hex `prefix:user:account:user` set; a member is deleted only when the session blob’s `account_id`/`user_id` match; `ListForUser` reads both indexes and skips mismatched blobs.
+- **Checked:** `auth/redis/store.go:293–302` runs `revokeAllScript` on `userKey` then `legacyUserKey`. `auth/redis/lua.go:82–106` SREMs/DELs the blob only when `rec.account_id == want_acct and rec.user_id == want_user`; missing blobs are SREMed; the set is DELed only when empty. `ListForUser` uses `membersUserIndexes` (`auth/redis/store.go:566–582`) and continues on account/user mismatch (`auth/redis/store.go:332–334`) without deleting the foreign member.
+- **PoCs:** F13 finding test now inverted-fails. `TestAttempt_RedisLegacyColonPairNotCrossRevoked` moves `review-<suf>-x:y`/`z` and `review-<suf>-x`/`y:z` onto the same legacy key, `RevokeAllForUser` A, Check A is gone, Check B lives, `ListForUser` B length 1.
+
+### F14 — Low — **Fixed**
+
+- **Claim:** `deleteScript`, `revokeByPublicScript`, and `drop_session` SREM the hex-encoded user index and the legacy plaintext key.
+- **Checked:** `luaUserIndex` (`auth/redis/lua.go:25–37`) hex-encodes with Lua `%02x` (lowercase, same as `encoding/hex`) and SREMs both keys. Used from `deleteScript` (`auth/redis/lua.go:51`), `revokeByPublicScript` (`auth/redis/lua.go:74`), and `drop_session` (`auth/redis/lua.go:114`) which is inlined into rotation, challenge, and bind-device scripts. Go `sremUserIndexes` (`auth/redis/store.go:585–591`) is the ListForUser stale-member path. `lastSeenScript` does not drop sessions. No other session-removal path was found that SREMs only one index.
+- **PoCs:** `TestFinding_RedisRevokeLeavesHexUserIndex` **passes**.
+
+### F15 — Low — **Fixed** (Header map at Hijack/Flush)
+
+- **Claim:** when the underlying writer is an `http.Hijacker`, `SecurityHeaders` uses a wrapper that applies the pinned headers and forwards `Hijack`.
+- **Checked:** `auth/headers.go:33–35` selects `pinnedHijackWriter` only if the inner writer is a Hijacker. `Hijack` (`auth/headers.go:84–90`) calls `apply()` then `Hijack()`. `Flush` (`auth/headers.go:64–68`) still applies then flushes; `pinnedHijackWriter` embeds that method.
+- **PoCs:** F15 finding test now inverted-fails. `TestAttempt_HijackAppliesPinnedCSP` overwrites CSP then Hijack; map holds the pinned CSP plus the other four security headers. `TestAttempt_FlushAppliesPinnedCSP` overwrites CSP then Flush; map holds the pinned policy.
+- **Residual (not a new finding):** `apply()` writes the `http.Header` map. After `Hijack` returns the raw connection, later `Header().Set` and the outer `pw.apply()` after `ServeHTTP` do not rewrite bytes already sent on that connection. A handler that writes its own HTTP response on the hijacked conn can omit CSP. Typical `WriteHeader` then Hijack still goes through `pinnedHeaderWriter.WriteHeader`, which applies the pin first.
+
+### Dual-read / dual-SREM vs F1
+
+Dual-SREM is member-specific (`SREM key hash`), not `DEL` of the set, so it does not revive the colon-split F1 cross-revoke on current hex keys. `revokeAllScript` on a colliding **legacy** key leaves non-matching blobs. `TestFinding_RedisUserKeyColonCollision` still passes on hex `userKey`.
+
+A second alias exists by construction: `legacyUserKey(hex(accountB), hex(userB))` equals `userKey(accountB, userB)`. `TestAttempt_HexIndexNotWipedByCollidingLegacyPrincipal` creates both principals, `RevokeAllForUser` the hex-as-plaintext pair, and Check/List of B stay intact because of the blob account/user match. `ListForUser` of the colliding principal does not return the other principal’s `SessionInfo`.
+
+### New findings
+
+**None.** No new Critical, High, or Medium. F5 remains the open Low from commit 4 (plus-alias emails). Residual Hijack-on-the-wire note is under F15, not a new ID.
+
+### Critical / High / Medium remaining
+
+**None** on this tree. F13 is closed. Open items from earlier reviews are Low (F5) plus accepted host-duty justifications (F6, F7, F9–F12).
+
+### PoC index updates (this commit)
+
+| Test | Kind after 08cf837 |
+|---|---|
+| `TestFinding_RedisRevokeAllMissesLegacyPlainUserKey` | inverted fail — F13 gone |
+| `TestFinding_RedisRevokeLeavesHexUserIndex` | **passes** — F14 gone |
+| `TestFinding_SecurityHeadersHidesHijacker` | inverted fail — F15 gone |
+| `TestFinding_RedisUserKeyColonCollision` | **passes** — F1 still gone |
+| `TestAttempt_RedisLegacyColonPairNotCrossRevoked` | blocked (legacy wipe does not sign out the other colon pair) |
+| `TestAttempt_HexIndexNotWipedByCollidingLegacyPrincipal` | blocked (legacy EVAL does not wipe the hex index of `unhex(id)`) |
+| `TestAttempt_HijackAppliesPinnedCSP` | blocked (Hijack applies pin to the Header map) |
+| `TestAttempt_FlushAppliesPinnedCSP` | blocked (Flush applies pin) |
