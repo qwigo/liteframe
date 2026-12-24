@@ -257,11 +257,22 @@ func (s *Store) Revoke(ctx context.Context, plainSessionID string) error {
 }
 
 // RevokeByPublicID deletes the session with publicID for this account/user.
+// Unknown IDs and IDs that belong to another user succeed without error.
 func (s *Store) RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errUnimplemented
+	if publicID == "" {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		DELETE FROM sessions
+		WHERE public_id = $1 AND account_id = $2 AND user_id = $3
+	`, publicID, accountID, userID)
+	if err != nil {
+		return errQueryFailed
+	}
+	return nil
 }
 
 // RevokeAllForUser deletes every session for the account/user pair.
@@ -269,15 +280,71 @@ func (s *Store) RevokeAllForUser(ctx context.Context, accountID, userID string) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errUnimplemented
+	_, err := s.pool.Exec(ctx, `
+		DELETE FROM sessions WHERE account_id = $1 AND user_id = $2
+	`, accountID, userID)
+	if err != nil {
+		return errQueryFailed
+	}
+	return nil
 }
 
-// ListForUser returns listing DTOs for the user's sessions.
+// ListForUser returns listing DTOs for the user's sessions. It never includes
+// session IDs or ID hashes. Current is left false.
 func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]auth.SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return nil, errUnimplemented
+	rows, err := s.pool.Query(ctx, `
+		SELECT id_hash, public_id, created_at, last_seen_at, user_agent, device_pubkey
+		FROM sessions
+		WHERE account_id = $1 AND user_id = $2
+	`, accountID, userID)
+	if err != nil {
+		return nil, errQueryFailed
+	}
+	defer rows.Close()
+
+	now := s.clock.Now()
+	var out []auth.SessionInfo
+	var expired [][]byte
+	for rows.Next() {
+		var (
+			idHash     []byte
+			publicID   string
+			createdAt  time.Time
+			lastSeenAt time.Time
+			userAgent  string
+			pubkey     []byte
+		)
+		if err := rows.Scan(&idHash, &publicID, &createdAt, &lastSeenAt, &userAgent, &pubkey); err != nil {
+			return nil, errQueryFailed
+		}
+		rec := &auth.Session{CreatedAt: createdAt, LastSeenAt: lastSeenAt}
+		if sessionTimedOut(rec, now, s.idle, s.absolute) {
+			expired = append(expired, idHash)
+			continue
+		}
+		out = append(out, auth.SessionInfo{
+			PublicID:    publicID,
+			CreatedAt:   createdAt,
+			LastSeenAt:  lastSeenAt,
+			UserAgent:   userAgent,
+			DeviceBound: len(pubkey) > 0,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errQueryFailed
+	}
+	for _, h := range expired {
+		if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, h); err != nil {
+			return nil, errQueryFailed
+		}
+	}
+	if out == nil {
+		out = []auth.SessionInfo{}
+	}
+	return out, nil
 }
 
 // CompareRotation is one atomic SQL transaction: SELECT FOR UPDATE, apply
