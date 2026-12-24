@@ -1,9 +1,12 @@
 package auth
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"html/template"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +48,58 @@ func TestSecurityHeadersExactValues(t *testing.T) {
 	rec := httptest.NewRecorder()
 	SecurityHeaders(inner).ServeHTTP(rec, req)
 	assertSecurityHeaders(t, rec)
+}
+
+func TestSecurityHeadersPinsAgainstHandlerOverwrite(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src *")
+		w.Header().Del("X-Content-Type-Options")
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+	rec := httptest.NewRecorder()
+	SecurityHeaders(inner).ServeHTTP(rec, req)
+	assertSecurityHeaders(t, rec)
+}
+
+func TestSecurityHeadersForwardsHijacker(t *testing.T) {
+	base := &hijackRecorder{ResponseWriter: httptest.NewRecorder()}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("SecurityHeaders hid http.Hijacker")
+		}
+		_, _, err := h.Hijack()
+		if err == nil || err.Error() != "test hijack" {
+			t.Fatalf("Hijack err = %v, want test hijack", err)
+		}
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+	SecurityHeaders(inner).ServeHTTP(base, req)
+	if !base.hijacked {
+		t.Fatal("Hijack was not forwarded to the underlying writer")
+	}
+}
+
+func TestSecurityHeadersHidesHijackerWhenInnerLacksIt(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := w.(http.Hijacker); ok {
+			t.Fatal("SecurityHeaders claimed Hijacker for a non-hijacking writer")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+	SecurityHeaders(inner).ServeHTTP(httptest.NewRecorder(), req)
+}
+
+type hijackRecorder struct {
+	http.ResponseWriter
+	hijacked bool
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	return nil, nil, errors.New("test hijack")
 }
 
 func TestLoginErrorResponseHasCSP(t *testing.T) {

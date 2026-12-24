@@ -19,8 +19,26 @@ end
 return 1
 `)
 
+// luaUserIndex hex-encodes account and user ids the same way Go userKey
+// does (encoding/hex lowercase) and also SREMs the pre-hex plaintext key
+// so mixed indexes from before the encoding change stay consistent.
+const luaUserIndex = `
+local function tohex(s)
+  return (string.gsub(s, '.', function(c)
+    return string.format('%02x', string.byte(c))
+  end))
+end
+local function srem_user_index(prefix, account_id, user_id, hash)
+  if not account_id or not user_id or account_id == '' or user_id == '' then
+    return
+  end
+  redis.call('SREM', prefix .. ':user:' .. tohex(account_id) .. ':' .. tohex(user_id), hash)
+  redis.call('SREM', prefix .. ':user:' .. account_id .. ':' .. user_id, hash)
+end
+`
+
 // deleteScript removes a session and its indexes. Missing keys succeed.
-var deleteScript = goredis.NewScript(`
+var deleteScript = goredis.NewScript(luaUserIndex + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
   return 0
@@ -30,15 +48,13 @@ redis.call('DEL', KEYS[1])
 if rec.public_id and rec.public_id ~= '' then
   redis.call('DEL', ARGV[1] .. ':public:' .. rec.public_id)
 end
-if rec.account_id and rec.user_id then
-  redis.call('SREM', ARGV[1] .. ':user:' .. rec.account_id .. ':' .. rec.user_id, ARGV[2])
-end
+srem_user_index(ARGV[1], rec.account_id, rec.user_id, ARGV[2])
 return 1
 `)
 
 // revokeByPublicScript deletes the session pointed to by the public-id index
 // only when account and user match. Cross-user ids are left untouched.
-var revokeByPublicScript = goredis.NewScript(`
+var revokeByPublicScript = goredis.NewScript(luaUserIndex + `
 local hash = redis.call('GET', KEYS[1])
 if not hash then
   return 0
@@ -55,27 +71,38 @@ if rec.account_id ~= ARGV[2] or rec.user_id ~= ARGV[3] then
 end
 redis.call('DEL', skey)
 redis.call('DEL', KEYS[1])
-redis.call('SREM', ARGV[1] .. ':user:' .. rec.account_id .. ':' .. rec.user_id, hash)
+srem_user_index(ARGV[1], rec.account_id, rec.user_id, hash)
 return 1
 `)
 
-// revokeAllScript deletes every session in a user set and the matching
-// public-id indexes.
+// revokeAllScript deletes sessions in KEYS[1] whose blob account/user
+// match ARGV[2]/ARGV[3]. Missing blobs are SREMed. Other members (a
+// colliding pre-hex index) are left. The set is DELed when empty.
+// Callers pass the hex key and the pre-hex key in separate EVALs.
 var revokeAllScript = goredis.NewScript(`
 local members = redis.call('SMEMBERS', KEYS[1])
+local want_acct = ARGV[2]
+local want_user = ARGV[3]
 for _, hash in ipairs(members) do
   local skey = ARGV[1] .. ':session:' .. hash
   local raw = redis.call('GET', skey)
-  if raw then
+  if not raw then
+    redis.call('SREM', KEYS[1], hash)
+  else
     local rec = cjson.decode(raw)
-    redis.call('DEL', skey)
-    if rec.public_id and rec.public_id ~= '' then
-      redis.call('DEL', ARGV[1] .. ':public:' .. rec.public_id)
+    if rec.account_id == want_acct and rec.user_id == want_user then
+      redis.call('DEL', skey)
+      if rec.public_id and rec.public_id ~= '' then
+        redis.call('DEL', ARGV[1] .. ':public:' .. rec.public_id)
+      end
+      redis.call('SREM', KEYS[1], hash)
     end
   end
 end
-redis.call('DEL', KEYS[1])
-return #members
+if redis.call('SCARD', KEYS[1]) == 0 then
+  redis.call('DEL', KEYS[1])
+end
+return 1
 `)
 
 const luaDropSession = `
@@ -84,9 +111,7 @@ local function drop_session(prefix, session_key, hash, rec)
   if rec.public_id and rec.public_id ~= '' then
     redis.call('DEL', prefix .. ':public:' .. rec.public_id)
   end
-  if rec.account_id and rec.user_id then
-    redis.call('SREM', prefix .. ':user:' .. rec.account_id .. ':' .. rec.user_id, hash)
-  end
+  srem_user_index(prefix, rec.account_id, rec.user_id, hash)
 end
 `
 
@@ -106,7 +131,7 @@ end
 
 // compareRotationScript is one atomic EVAL of spec §10. Two connections
 // cannot both promote the same pending rid.
-var compareRotationScript = goredis.NewScript(luaDropSession + luaTimedOut + luaSaveKeepTTL + `
+var compareRotationScript = goredis.NewScript(luaUserIndex + luaDropSession + luaTimedOut + luaSaveKeepTTL + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
   return {'no_session', '0', ''}
@@ -152,7 +177,7 @@ return {'reuse', '0', ''}
 
 // addChallengeScript appends a single-use challenge and prunes expired
 // and excess values.
-var addChallengeScript = goredis.NewScript(luaDropSession + luaTimedOut + luaSaveKeepTTL + `
+var addChallengeScript = goredis.NewScript(luaUserIndex + luaDropSession + luaTimedOut + luaSaveKeepTTL + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
   return {'no_session', ''}
@@ -189,7 +214,7 @@ return {'ok', ARGV[3]}
 
 // consumeChallengeScript removes one unused, unexpired challenge. Two
 // connections cannot both consume the same value.
-var consumeChallengeScript = goredis.NewScript(luaDropSession + luaTimedOut + luaSaveKeepTTL + `
+var consumeChallengeScript = goredis.NewScript(luaUserIndex + luaDropSession + luaTimedOut + luaSaveKeepTTL + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
   return {'no_session'}
@@ -234,7 +259,7 @@ return {'ok'}
 `)
 
 // bindDeviceScript stores the public key only when none is present.
-var bindDeviceScript = goredis.NewScript(luaDropSession + luaTimedOut + luaSaveKeepTTL + `
+var bindDeviceScript = goredis.NewScript(luaUserIndex + luaDropSession + luaTimedOut + luaSaveKeepTTL + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
   return {'no_session', ''}

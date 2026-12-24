@@ -82,16 +82,26 @@ func (a *Authenticator) serveLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if retry, ok := a.allowKey(ipk, IPFailureLimit); !ok {
+		a.releaseKey(acctKey)
 		a.logSecurity(r, EventRateLimited, "", "")
 		writeRateLimited(w, retry)
 		return
 	}
+	counted := false
+	defer func() {
+		if counted {
+			return
+		}
+		a.releaseKey(acctKey)
+		a.releaseKey(ipk)
+	}()
 
 	accountID, userID, err := a.verifyPassword(r.Context(), email, password)
 	if err != nil {
 		if errors.Is(err, ErrInvalidCredentials) {
 			a.recordKey(acctKey, AccountFailureLimit)
 			a.recordKey(ipk, IPFailureLimit)
+			counted = true
 			a.logSecurity(r, EventSignInFailure, "", "")
 			writeInvalidCredentials(w)
 			return
@@ -120,6 +130,13 @@ func (a *Authenticator) recordKey(key string, limit int) {
 		return
 	}
 	a.Limiter.Record(key, limit)
+}
+
+func (a *Authenticator) releaseKey(key string) {
+	if a.Limiter == nil {
+		return
+	}
+	a.Limiter.Release(key)
 }
 
 func (a *Authenticator) verifyPassword(ctx context.Context, email, password string) (accountID, userID string, err error) {
@@ -205,11 +222,21 @@ func (a *Authenticator) serveLogout(w http.ResponseWriter, r *http.Request) {
 	if a == nil || a.Tokens == nil || a.Store == nil {
 		if len(cookies) > 0 {
 			incomplete = true
-			a.logf("auth: session revoke failed during logout; sign-out may be incomplete")
+			if a != nil {
+				a.logf("auth: session revoke failed during logout; sign-out may be incomplete")
+			}
 		}
-	} else if len(cookies) == 1 {
-		claims, err := a.Tokens.Validate(cookies[0].Value, TokenTypeSession)
-		if err == nil && claims != nil {
+	} else if len(cookies) > 0 {
+		seen := make(map[string]struct{}, len(cookies))
+		for _, c := range cookies {
+			if _, dup := seen[c.Value]; dup {
+				continue
+			}
+			seen[c.Value] = struct{}{}
+			claims, err := a.Tokens.Validate(c.Value, TokenTypeSession)
+			if err != nil || claims == nil {
+				continue
+			}
 			if err := a.Store.Revoke(r.Context(), claims.SessionID); err != nil {
 				incomplete = true
 				a.logf("auth: session revoke failed during logout; sign-out may be incomplete")

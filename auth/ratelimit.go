@@ -25,9 +25,15 @@ const (
 // FailedAttemptLimiter gates login attempts after repeated failures.
 // Keys are opaque strings (normalized email or IP). Implementations must
 // not sleep; callers send 429 Retry-After when ok is false.
+//
+// Allow must atomically reserve a slot under limit so concurrent callers
+// cannot all proceed. Record converts that reservation into a counted
+// failure. Release drops the reservation when the attempt succeeded or
+// was not a credential failure.
 type FailedAttemptLimiter interface {
 	Allow(key string, limit int) (retryAfter time.Duration, ok bool)
 	Record(key string, limit int)
+	Release(key string)
 }
 
 // MemoryLimiter is an in-process FailedAttemptLimiter. Counters are not shared across processes.
@@ -40,6 +46,8 @@ type MemoryLimiter struct {
 	mu     sync.Mutex
 	// failures holds timestamps of recorded failures per key.
 	failures map[string][]time.Time
+	// pending is the number of Allow reservations not yet Record/Release.
+	pending map[string]int
 	// lockUntil is an extra lockout that doubles up to window.
 	lockUntil map[string]time.Time
 	lockFor   map[string]time.Duration
@@ -58,6 +66,7 @@ func NewMemoryLimiter(clock Clock, window time.Duration) *MemoryLimiter {
 		clock:     clock,
 		window:    window,
 		failures:  make(map[string][]time.Time),
+		pending:   make(map[string]int),
 		lockUntil: make(map[string]time.Time),
 		lockFor:   make(map[string]time.Duration),
 	}
@@ -80,19 +89,24 @@ func (l *MemoryLimiter) Allow(key string, limit int) (time.Duration, bool) {
 		return clampRetry(until.Sub(now), l.window), false
 	}
 	fails := l.failures[key]
-	if len(fails) < limit {
-		return 0, true
+	if len(fails)+l.pending[key] >= limit {
+		retry := l.window
+		if len(fails) > 0 {
+			retry = fails[0].Add(l.window).Sub(now)
+			if retry <= 0 {
+				retry = time.Second
+			}
+		}
+		return clampRetry(retry, l.window), false
 	}
-	retry := fails[0].Add(l.window).Sub(now)
-	if retry <= 0 {
-		return 0, true
-	}
-	return clampRetry(retry, l.window), false
+	l.pending[key]++
+	return 0, true
 }
 
-// Record stores a failed attempt for key. When the in-window count
-// reaches limit, lockout starts at the remaining window and doubles on
-// later failures, capped at the 15-minute window.
+// Record stores a failed attempt for key. When called after Allow, it
+// consumes the reservation instead of counting a second failure. When
+// the in-window count reaches limit, lockout starts at the remaining
+// window and doubles on later failures, capped at the 15-minute window.
 func (l *MemoryLimiter) Record(key string, limit int) {
 	if l == nil {
 		return
@@ -100,6 +114,7 @@ func (l *MemoryLimiter) Record(key string, limit int) {
 	now := l.clock.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.takePending(key)
 	l.failures[key] = append(l.failures[key], now)
 	l.pruneLocked(key, now)
 	if len(l.failures[key]) < limit {
@@ -118,6 +133,29 @@ func (l *MemoryLimiter) Record(key string, limit int) {
 		until = existing
 	}
 	l.lockUntil[key] = until
+}
+
+// Release drops a reservation taken by Allow. Call it when the attempt
+// succeeded or was not a credential failure (so the slot is not counted).
+func (l *MemoryLimiter) Release(key string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.takePending(key)
+}
+
+func (l *MemoryLimiter) takePending(key string) {
+	n := l.pending[key]
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		delete(l.pending, key)
+		return
+	}
+	l.pending[key] = n - 1
 }
 
 func (l *MemoryLimiter) pruneLocked(key string, now time.Time) {

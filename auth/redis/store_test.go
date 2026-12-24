@@ -536,6 +536,169 @@ func TestCheckFailClosed(t *testing.T) {
 	}
 }
 
+func TestUserKeyColonPairsDoNotCollide(t *testing.T) {
+	s := &Store{prefix: "lf"}
+	pairs := [][2]string{
+		{"a:b", "c"},
+		{"a", "b:c"},
+		{"ab", "c"},
+		{"a", "bc"},
+		{"a:b:c", "d"},
+		{"a", "b:c:d"},
+	}
+	seen := make(map[string][2]string)
+	for _, p := range pairs {
+		k := s.userKey(p[0], p[1])
+		if prev, ok := seen[k]; ok {
+			t.Fatalf("userKey(%q, %q) = userKey(%q, %q) = %q", p[0], p[1], prev[0], prev[1], k)
+		}
+		seen[k] = p
+	}
+}
+
+func TestRevokeAllForUserColonIDsDoNotCollide(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	plainA, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a:b", UserID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainB, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a", UserID: "b:c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeAllForUser(ctx, "a:b", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Check(ctx, plainA, "a:b", "c"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("A still live: %v", err)
+	}
+	if _, err := store.Check(ctx, plainB, "a", "b:c"); err != nil {
+		t.Fatalf("B revoked via colon-colliding user index: %v", err)
+	}
+}
+
+func TestRevokeAllForUserRevokesLegacyPlainIndex(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	acct, user := "legacy-acct", "legacy-user"
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: acct, UserID: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashHex := sha256Hex(plain)
+	hexKey := store.userKey(acct, user)
+	legacyKey := store.legacyUserKey(acct, user)
+	if n, err := store.client.SRem(ctx, hexKey, hashHex).Result(); err != nil || n != 1 {
+		t.Fatalf("move off hex index: n=%d err=%v", n, err)
+	}
+	if err := store.client.SAdd(ctx, legacyKey, hashHex).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeAllForUser(ctx, acct, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Check(ctx, plain, acct, user); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("legacy-indexed session still live after RevokeAllForUser: %v", err)
+	}
+	if n, err := store.client.Exists(ctx, legacyKey).Result(); err != nil || n != 0 {
+		t.Fatalf("legacy index key still present: n=%d err=%v", n, err)
+	}
+}
+
+func TestRevokeAllLegacyIndexDoesNotCrossRevokeColonPair(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	plainA, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a:b", UserID: "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainB, _, err := store.Create(ctx, auth.CreateSession{AccountID: "a", UserID: "b:c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashA, hashB := sha256Hex(plainA), sha256Hex(plainB)
+	if err := store.client.SRem(ctx, store.userKey("a:b", "c"), hashA).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.client.SRem(ctx, store.userKey("a", "b:c"), hashB).Err(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := store.legacyUserKey("a:b", "c")
+	if store.legacyUserKey("a", "b:c") != legacy {
+		t.Fatal("expected colliding legacy keys for colon-split ids")
+	}
+	if err := store.client.SAdd(ctx, legacy, hashA, hashB).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeAllForUser(ctx, "a:b", "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Check(ctx, plainA, "a:b", "c"); !errors.Is(err, auth.ErrNoSession) {
+		t.Fatalf("A still live: %v", err)
+	}
+	if _, err := store.Check(ctx, plainB, "a", "b:c"); err != nil {
+		t.Fatalf("B revoked via colliding legacy index: %v", err)
+	}
+}
+
+func TestRevokeRemovesHexUserIndexMember(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	acct, user := "srem-acct", "srem-user"
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: acct, UserID: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Revoke(ctx, plain); err != nil {
+		t.Fatal(err)
+	}
+	hashHex := sha256Hex(plain)
+	ok, err := store.client.SIsMember(ctx, store.userKey(acct, user), hashHex).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("Revoke left the session hash in the hex user index")
+	}
+}
+
+func TestRevokeByPublicIDRemovesHexUserIndexMember(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	acct, user := "pub-acct", "pub-user"
+	plain, rec, err := store.Create(ctx, auth.CreateSession{AccountID: acct, UserID: user})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RevokeByPublicID(ctx, acct, user, rec.PublicID); err != nil {
+		t.Fatal(err)
+	}
+	hashHex := sha256Hex(plain)
+	ok, err := store.client.SIsMember(ctx, store.userKey(acct, user), hashHex).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("RevokeByPublicID left the session hash in the hex user index")
+	}
+}
+
+func sha256Hex(plain string) string {
+	sum := sha256.Sum256([]byte(plain))
+	return hex.EncodeToString(sum[:])
+}
+
 func TestCreateRejectsEmptyIDs(t *testing.T) {
 	ctx := context.Background()
 	clock := &auth.FakeClock{}

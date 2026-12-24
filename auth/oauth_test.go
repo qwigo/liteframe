@@ -528,6 +528,37 @@ func TestOAuthInvitationReuseFails(t *testing.T) {
 	}
 }
 
+func TestMemoryFlowStoreTakeIsSingleUse(t *testing.T) {
+	ctx := context.Background()
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	s := NewMemoryFlowStore(clock)
+	flow := Flow{
+		Provider:  "google",
+		State:     "state-1",
+		Nonce:     "nonce-1",
+		Verifier:  "verifier-1",
+		ExpiresAt: clock.Now().Add(time.Minute),
+	}
+	if err := s.Save(ctx, "flow-id", flow); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	got, ok, err := s.Take(ctx, "flow-id")
+	if err != nil || !ok {
+		t.Fatalf("first Take() ok=%v err=%v, want ok", ok, err)
+	}
+	if got.State != "state-1" {
+		t.Fatalf("Take() state = %q, want state-1", got.State)
+	}
+	_, ok, err = s.Take(ctx, "flow-id")
+	if err != nil {
+		t.Fatalf("second Take() error = %v", err)
+	}
+	if ok {
+		t.Fatal("second Take() succeeded; flow must be single-use")
+	}
+}
+
 func TestMemoryFlowStoreSaveUnderLimitConcurrent(t *testing.T) {
 	clock := &FakeClock{}
 	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))

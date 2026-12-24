@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,6 +30,56 @@ func TestMemoryLimiterAccountWindow(t *testing.T) {
 	clock.Advance(retry)
 	if _, ok := l.Allow(key, AccountFailureLimit); !ok {
 		t.Fatal("Allow after wait, want ok")
+	}
+}
+
+func TestMemoryLimiterConcurrentAllowRespectsLimit(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	l := NewMemoryLimiter(clock, 0)
+	const key = "acct:burst@example.test"
+	const n = 40
+	okFlags := make([]bool, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer wg.Done()
+			_, ok := l.Allow(key, AccountFailureLimit)
+			okFlags[i] = ok
+		}(i)
+	}
+	wg.Wait()
+	var allowed int
+	for _, ok := range okFlags {
+		if ok {
+			allowed++
+		}
+	}
+	if allowed != AccountFailureLimit {
+		t.Fatalf("concurrent Allow ok = %d, want %d", allowed, AccountFailureLimit)
+	}
+	for i := 0; i < allowed; i++ {
+		l.Record(key, AccountFailureLimit)
+	}
+	if _, ok := l.Allow(key, AccountFailureLimit); ok {
+		t.Fatal("Allow after concurrent reservations recorded, want locked")
+	}
+}
+
+func TestMemoryLimiterReleaseDoesNotCountFailure(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	l := NewMemoryLimiter(clock, 0)
+	const key = "acct:ok@example.test"
+	for i := 0; i < AccountFailureLimit; i++ {
+		if _, ok := l.Allow(key, AccountFailureLimit); !ok {
+			t.Fatalf("Allow %d after Release path", i+1)
+		}
+		l.Release(key)
+	}
+	if _, ok := l.Allow(key, AccountFailureLimit); !ok {
+		t.Fatal("Allow after released successes, want ok")
 	}
 }
 
