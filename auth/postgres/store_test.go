@@ -467,6 +467,36 @@ func TestBindDeviceRefusesReplace(t *testing.T) {
 	}
 }
 
+func TestCheckFailClosed(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	id, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.Check(canceled, id, "acct_1", "user_1")
+	if err == nil {
+		t.Fatal("Check(canceled) error = nil, want context error")
+	}
+	if errors.Is(err, auth.ErrNoSession) {
+		t.Fatal("canceled context must not be converted to ErrNoSession")
+	}
+
+	store.Close()
+	_, err = store.Check(ctx, id, "acct_1", "user_1")
+	if err == nil {
+		t.Fatal("Check after Close() error = nil, want a store error")
+	}
+	if errors.Is(err, auth.ErrNoSession) {
+		t.Fatal("closed pool must not be converted to ErrNoSession")
+	}
+}
+
 func TestCreateRejectsEmptyIDs(t *testing.T) {
 	ctx := context.Background()
 	clock := &auth.FakeClock{}

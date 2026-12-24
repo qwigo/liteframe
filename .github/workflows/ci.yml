@@ -10,6 +10,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # CI-only Postgres. Do not reuse this password or DSN outside Actions.
+    env:
+      LITEFRAME_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/liteframe_test?sslmode=disable
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: liteframe_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

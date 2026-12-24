@@ -113,7 +113,7 @@ func dsnOrSkip(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("LITEFRAME_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("LITEFRAME_POSTGRES_DSN is unset; skipping Postgres tests")
+		t.Skip("LITEFRAME_POSTGRES_DSN is unset; skipping Postgres tests (set in CI; not testing.Short)")
 	}
 	return dsn
 }
