@@ -2,7 +2,7 @@
 
 This file is the spec v4 appendix brief for the independent reviewer. It is not a new policy.
 
-The reviewer is a **separate agent with no memory of implementation**. Give that agent only this repository, spec v4 (JWT cookie authentication, security-reviewed 22 December 2026), and `.ai-workspace/plans/11.md`. Do not give it the implementing agent's chat.
+The reviewer is a **separate agent with no memory of implementation**. Give that agent only this repository, spec v4 (JWT cookie authentication, 22 December 2026), and `.ai-workspace/plans/11.md`. Do not give it the implementing agent's chat.
 
 Assume the authentication code is wrong until you have shown otherwise. Do not rely on the author's summary, comments, or tests as evidence. Do not change production code. Write proof-of-concept tests in this `review/` directory only.
 

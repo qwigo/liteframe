@@ -287,8 +287,8 @@ func TestValidateRejectsOversizedSignedToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(token) <= 4096 {
-		t.Fatalf("token length %d, want > 4096 so the size limit is exercised", len(token))
+	if len(token) <= maxTokenBytes {
+		t.Fatalf("token length %d, want > %d so the size limit is exercised", len(token), maxTokenBytes)
 	}
 	claims, err := svc.Validate(token, sessionTyp)
 	assertInvalidToken(t, claims, err)

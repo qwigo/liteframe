@@ -504,6 +504,26 @@ func (s checkAlwaysMissStore) CompareRotation(ctx context.Context, plainSessionI
 	return RotationOutcome{Status: RotationAccepted}, nil
 }
 
+func TestRequireLoginDuplicateCookiesUnauthenticated(t *testing.T) {
+	a, store := testAuth(t, nil)
+	_, token := issueSession(t, a, store, "acct_1", "user_1")
+	called := false
+	h := a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.Header.Add("Cookie", SessionCookieName+"="+token)
+	req.Header.Add("Cookie", SessionCookieName+"="+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if called {
+		t.Fatal("handler called; duplicate session cookies must be unauthenticated")
+	}
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+}
+
 func TestRequireLoginRequiresLiveSessionRecord(t *testing.T) {
 	a, mem := testAuth(t, nil)
 	_, token := issueSession(t, a, mem, "acct_1", "user_1")

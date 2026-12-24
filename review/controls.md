@@ -41,7 +41,7 @@ Each control was temporarily weakened in a working tree, the named test was run,
 | Idle timeout | `TestMemoryStoreContract/mismatch_timeouts_disabled/idle_timeout` | no |
 | Fail-closed 503 | `TestRequireLoginStoreErrorFailClosed` | no |
 | Cross-origin protection | `TestProtectRejectsCrossSitePOST` | no |
-| Duplicate-cookie check | `TestReadSessionCookie` (two session cookies) | no |
+| Duplicate-cookie check | `TestReadSessionCookie` (two session cookies); `TestRequireLoginDuplicateCookiesUnauthenticated` covers RequireLogin | no (middleware test added in review) |
 | Safe `next` | `TestSafeNextRejected` | no |
 | Clearing cookies only when one was sent | `TestRequireLoginNoCookieDoesNotClear` | no |
 | Clock leeway | `TestValidateAcceptsIatFiveSecondsInFuture` | no |
