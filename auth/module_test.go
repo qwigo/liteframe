@@ -80,6 +80,9 @@ func TestModuleVersionFloor(t *testing.T) {
 		{got: "v3.21.0", min: "v3.22.0", ok: false},
 		{got: "v0.38.0", min: "v0.38.0", ok: true},
 		{got: "v0.37.0", min: "v0.38.0", ok: false},
+		{got: "v9.24.1", min: "v9.24.1", ok: true},
+		{got: "v9.24.0", min: "v9.24.1", ok: false},
+		{got: "v9.25.0", min: "v9.24.1", ok: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.got+"_vs_"+tc.min, func(t *testing.T) {
@@ -124,6 +127,7 @@ func TestAllowedDependencies(t *testing.T) {
 		{path: "github.com/coreos/go-oidc/v3", min: "v3.22.0"},
 		{path: "golang.org/x/oauth2", min: "v0.38.0"},
 		{path: "github.com/jackc/pgx/v5", min: "v5.13.0"},
+		{path: "github.com/redis/go-redis/v9", min: "v9.24.1"},
 	}
 	allowed := make(map[string]string, len(floors))
 	for _, floor := range floors {
@@ -141,8 +145,13 @@ func TestAllowedDependencies(t *testing.T) {
 	t.Run("no extra direct requires", func(t *testing.T) {
 		for path := range direct {
 			if _, ok := allowed[path]; !ok {
-				t.Errorf("unexpected direct require %s (only jwt/v5, go-oidc/v3, x/oauth2, and pgx/v5 are allowed)", path)
+				t.Errorf("unexpected direct require %s (only jwt/v5, go-oidc/v3, x/oauth2, pgx/v5, and go-redis/v9 are allowed)", path)
 			}
+		}
+	})
+	t.Run("rueidis is not a direct require", func(t *testing.T) {
+		if _, ok := direct["github.com/redis/rueidis"]; ok {
+			t.Fatal("github.com/redis/rueidis must not be a direct require; go-redis/v9 is the chosen Redis client")
 		}
 	})
 }

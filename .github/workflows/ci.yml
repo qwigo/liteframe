@@ -10,9 +10,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # CI-only Postgres. Do not reuse this password or DSN outside Actions.
+    # CI-only Postgres and Redis. Do not reuse the Postgres password or
+    # either connection URL outside Actions. Redis has no password.
     env:
       LITEFRAME_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/liteframe_test?sslmode=disable
+      LITEFRAME_REDIS_URL: redis://localhost:6379
     services:
       postgres:
         image: postgres:16
@@ -24,6 +26,15 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
