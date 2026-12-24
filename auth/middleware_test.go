@@ -490,6 +490,41 @@ func TestRequireLoginCompareRotationErrorFailClosed(t *testing.T) {
 	}
 }
 
+// checkAlwaysMissStore makes Check fail while CompareRotation succeeds, so a
+// skipped session-record check is distinguishable from rotation/reuse handling.
+type checkAlwaysMissStore struct {
+	Store
+}
+
+func (s checkAlwaysMissStore) Check(ctx context.Context, plainSessionID, accountID, userID string) (*Session, error) {
+	return nil, ErrNoSession
+}
+
+func (s checkAlwaysMissStore) CompareRotation(ctx context.Context, plainSessionID, rid string) (RotationOutcome, error) {
+	return RotationOutcome{Status: RotationAccepted}, nil
+}
+
+func TestRequireLoginRequiresLiveSessionRecord(t *testing.T) {
+	a, mem := testAuth(t, nil)
+	_, token := issueSession(t, a, mem, "acct_1", "user_1")
+	a.Store = checkAlwaysMissStore{Store: mem}
+
+	called := false
+	h := a.RequireLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodGet, "https://example.test/secret", nil)
+	req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if called {
+		t.Fatal("handler called; middleware must consult Store.Check")
+	}
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+}
+
 func TestAuthenticatorHasNoClaimsField(t *testing.T) {
 	rt := reflect.TypeOf(Authenticator{})
 	claims := reflect.TypeOf((*Claims)(nil))

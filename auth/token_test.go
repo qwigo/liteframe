@@ -277,6 +277,23 @@ func TestValidateRejects(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsOversizedSignedToken(t *testing.T) {
+	clock := &FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	svc := mustService(t, clock)
+	c := testClaims()
+	c.SessionID = strings.Repeat("s", 5000)
+	token, err := svc.Sign(sessionTyp, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(token) <= 4096 {
+		t.Fatalf("token length %d, want > 4096 so the size limit is exercised", len(token))
+	}
+	claims, err := svc.Validate(token, sessionTyp)
+	assertInvalidToken(t, claims, err)
+}
+
 func TestValidateAcceptsIatFiveSecondsInFuture(t *testing.T) {
 	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
 	clock := &FakeClock{}
