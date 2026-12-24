@@ -202,7 +202,7 @@ func (s *Store) Check(ctx context.Context, plainSessionID, accountID, userID str
 }
 
 func (s *Store) touchLastSeen(ctx context.Context, rec *auth.Session, now time.Time) error {
-	out, err := s.evalStrings(ctx, lastSeenScript, []string{s.sessionKey(rec.IDHash)}, now.UnixMilli())
+	out, err := s.evalStrings(ctx, lastSeenScript, []string{s.sessionKey(rec.IDHash)}, now.UnixMilli(), time.Minute.Milliseconds())
 	if err != nil {
 		return err
 	}
@@ -317,7 +317,9 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 		rec, err := s.load(ctx, hash)
 		if err != nil {
 			if errors.Is(err, auth.ErrNoSession) {
-				_ = s.client.SRem(ctx, s.userKey(accountID, userID), hashHex).Err()
+				if err := s.client.SRem(ctx, s.userKey(accountID, userID), hashHex).Err(); err != nil {
+					return nil, mapStoreErr(err)
+				}
 				continue
 			}
 			return nil, err
@@ -469,42 +471,49 @@ func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey
 	}
 	hash := hashSessionID(plainSessionID)
 	now := s.clock.Now()
-	id := rand.Text()
-	for id == plainSessionID {
-		id = rand.Text()
-	}
-	out, err := s.evalStrings(ctx, bindDeviceScript, []string{s.sessionKey(hash)},
-		s.prefix,
-		hex.EncodeToString(hash[:]),
-		base64.StdEncoding.EncodeToString(publicKey),
-		now.UnixMilli(),
-		s.idle.Milliseconds(),
-		s.absolute.Milliseconds(),
-		id,
-	)
-	if err != nil {
-		return "", err
-	}
-	if len(out) < 1 {
-		return "", errQueryFailed
-	}
-	ident := ""
-	if len(out) >= 2 {
-		ident = out[1]
-	}
-	switch out[0] {
-	case "no_session":
-		return "", auth.ErrNoSession
-	case "present":
-		return ident, auth.ErrDeviceKeyPresent
-	case "ok":
-		if ident == "" {
+	keyB64 := base64.StdEncoding.EncodeToString(publicKey)
+	hashHex := hex.EncodeToString(hash[:])
+	for i := 0; i < publicIDAttempts; i++ {
+		id := rand.Text()
+		for id == plainSessionID {
+			id = rand.Text()
+		}
+		out, err := s.evalStrings(ctx, bindDeviceScript, []string{s.sessionKey(hash)},
+			s.prefix,
+			hashHex,
+			keyB64,
+			now.UnixMilli(),
+			s.idle.Milliseconds(),
+			s.absolute.Milliseconds(),
+			id,
+		)
+		if err != nil {
+			return "", err
+		}
+		if len(out) < 1 {
 			return "", errQueryFailed
 		}
-		return ident, nil
-	default:
-		return "", errQueryFailed
+		ident := ""
+		if len(out) >= 2 {
+			ident = out[1]
+		}
+		switch out[0] {
+		case "no_session":
+			return "", auth.ErrNoSession
+		case "present":
+			return ident, auth.ErrDeviceKeyPresent
+		case "retry":
+			continue
+		case "ok":
+			if ident == "" {
+				return "", errQueryFailed
+			}
+			return ident, nil
+		default:
+			return "", errQueryFailed
+		}
 	}
+	return "", errQueryFailed
 }
 
 func (s *Store) evalStrings(ctx context.Context, script *goredis.Script, keys []string, args ...any) ([]string, error) {

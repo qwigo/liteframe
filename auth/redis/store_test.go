@@ -381,6 +381,9 @@ func TestBindDeviceRefusesReplace(t *testing.T) {
 	if got.Device.Identifier != id {
 		t.Fatalf("identifier changed: %q vs %q", got.Device.Identifier, id)
 	}
+	if id == got.PublicID {
+		t.Fatal("device identifier must be distinct from PublicID")
+	}
 }
 
 type stubStatus struct {

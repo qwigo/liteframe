@@ -248,6 +248,9 @@ end
 if rec.device_pubkey and rec.device_pubkey ~= '' then
   return {'present', rec.device_session_identifier or ''}
 end
+if ARGV[7] == rec.public_id then
+  return {'retry', ''}
+end
 rec.device_pubkey = ARGV[3]
 rec.device_bound_at_ms = now
 rec.device_session_identifier = ARGV[7]
@@ -255,7 +258,7 @@ save_session(KEYS[1], rec)
 return {'ok', ARGV[7]}
 `)
 
-// lastSeenScript bumps last_seen_at_ms only when it is at least a minute old.
+// lastSeenScript bumps last_seen_at_ms only when it is at least ARGV[2] ms old.
 var lastSeenScript = goredis.NewScript(luaSaveKeepTTL + `
 local raw = redis.call('GET', KEYS[1])
 if not raw then
@@ -264,7 +267,7 @@ end
 local rec = cjson.decode(raw)
 local now = tonumber(ARGV[1])
 local last = tonumber(rec.last_seen_at_ms) or 0
-if (now - last) >= 60000 then
+if (now - last) >= tonumber(ARGV[2]) then
   rec.last_seen_at_ms = now
   save_session(KEYS[1], rec)
   return {'updated', ARGV[1]}
