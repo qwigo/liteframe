@@ -2,13 +2,17 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 )
+
+var schemaSeq atomic.Uint64
 
 func TestSchemaSQLHasNoSecrets(t *testing.T) {
 	data, err := os.ReadFile("schema.sql")
@@ -33,10 +37,14 @@ func TestSchemaHasRequiredColumns(t *testing.T) {
 	t.Cleanup(func() { conn.Close(ctx) })
 
 	schema := uniqueSchema(t)
-	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
+	ident := pgx.Identifier{schema}.Sanitize()
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+ident); err != nil {
 		t.Fatalf("CREATE SCHEMA: %v", err)
 	}
-	if _, err := conn.Exec(ctx, "SET search_path TO "+pgx.Identifier{schema}.Sanitize()); err != nil {
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+ident+" CASCADE")
+	})
+	if _, err := conn.Exec(ctx, "SET search_path TO "+ident); err != nil {
 		t.Fatalf("SET search_path: %v", err)
 	}
 	sqlBytes, err := os.ReadFile("schema.sql")
@@ -121,21 +129,5 @@ func connectTest(t *testing.T) *pgx.Conn {
 
 func uniqueSchema(t *testing.T) string {
 	t.Helper()
-	name := "lf_" + strings.ToLower(t.Name())
-	name = strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z':
-			return r
-		case r >= '0' && r <= '9':
-			return r
-		case r == '_':
-			return r
-		default:
-			return '_'
-		}
-	}, name)
-	if len(name) > 63 {
-		name = name[:63]
-	}
-	return name
+	return fmt.Sprintf("lf_%d", schemaSeq.Add(1))
 }

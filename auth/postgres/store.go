@@ -1,0 +1,419 @@
+package postgres
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/qwigo/liteframe/auth"
+)
+
+const (
+	defaultIdle      = time.Hour
+	defaultAbsolute  = 12 * time.Hour
+	challengeTTL     = 5 * time.Minute
+	maxChallenges    = 5
+	publicIDAttempts = 8
+)
+
+var (
+	errDSNRequired    = errors.New("auth/postgres: DSN is required")
+	errConnectFailed  = errors.New("auth/postgres: connect failed")
+	errUnimplemented  = errors.New("auth/postgres: not implemented")
+	errAccountUserReq = errors.New("auth: account id and user id are required")
+	errSchemaApply    = errors.New("auth/postgres: apply schema failed")
+	errQueryFailed    = errors.New("auth/postgres: query failed")
+)
+
+// Store is a Postgres auth.Store. Mutations use SQL (transactions and
+// conditional writes) so two app processes cannot both promote the same
+// pending rid. A mutex is not the only guard.
+type Store struct {
+	pool     *pgxpool.Pool
+	clock    auth.Clock
+	idle     time.Duration
+	absolute time.Duration
+	status   auth.PrincipalStatus
+}
+
+// Open connects to Postgres using dsn. There is no default DSN; empty or
+// invalid values return an error. A nil clock uses auth.RealClock.
+// Non-positive idle or absolute durations use the Config defaults (1h and 12h).
+// Hosts apply schema.sql themselves (or call ApplySchema).
+func Open(ctx context.Context, dsn string, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) (*Store, error) {
+	return open(ctx, dsn, "", clk, idle, absolute, status)
+}
+
+func open(ctx context.Context, dsn, schema string, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dsn == "" {
+		return nil, errDSNRequired
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, errConnectFailed
+	}
+	if schema != "" {
+		ident := pgx.Identifier{schema}.Sanitize()
+		cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			_, err := conn.Exec(ctx, "SET search_path TO "+ident)
+			return err
+		}
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, errConnectFailed
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, errConnectFailed
+	}
+	if clk == nil {
+		clk = auth.RealClock{}
+	}
+	if idle <= 0 {
+		idle = defaultIdle
+	}
+	if absolute <= 0 {
+		absolute = defaultAbsolute
+	}
+	return &Store{
+		pool:     pool,
+		clock:    clk,
+		idle:     idle,
+		absolute: absolute,
+		status:   status,
+	}, nil
+}
+
+// ApplySchema creates the sessions table and indexes from schema.sql.
+func (s *Store) ApplySchema(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return errQueryFailed
+	}
+	if _, err := s.pool.Exec(ctx, schemaSQL); err != nil {
+		return errSchemaApply
+	}
+	return nil
+}
+
+// Close closes the connection pool.
+func (s *Store) Close() {
+	if s != nil && s.pool != nil {
+		s.pool.Close()
+	}
+}
+
+// Create stores a new session keyed by SHA-256 of a crypto/rand.Text ID.
+func (s *Store) Create(ctx context.Context, in auth.CreateSession) (string, *auth.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if in.AccountID == "" || in.UserID == "" {
+		return "", nil, errAccountUserReq
+	}
+	now := s.clock.Now()
+	plain := rand.Text()
+	rec := &auth.Session{
+		IDHash:         hashSessionID(plain),
+		PublicID:       rand.Text(),
+		AccountID:      in.AccountID,
+		UserID:         in.UserID,
+		CreatedAt:      now,
+		LastSeenAt:     now,
+		LastFullSignIn: now,
+		UserAgent:      auth.CoarseUserAgent(in.UserAgent),
+		Rotation: auth.RotationState{
+			CurrentID: rand.Text(),
+			CurrentAt: now,
+		},
+	}
+	for i := 0; i < publicIDAttempts; i++ {
+		if rec.PublicID == plain {
+			rec.PublicID = rand.Text()
+			continue
+		}
+		err := s.insertSession(ctx, rec)
+		if err == nil {
+			return plain, cloneSession(rec), nil
+		}
+		if isUniqueViolation(err) {
+			rec.PublicID = rand.Text()
+			continue
+		}
+		return "", nil, errQueryFailed
+	}
+	return "", nil, errQueryFailed
+}
+
+func (s *Store) insertSession(ctx context.Context, rec *auth.Session) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO sessions (
+			id_hash, public_id, account_id, user_id,
+			created_at, last_seen_at, last_full_sign_in_at, user_agent,
+			current_rid, current_rid_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, rec.IDHash[:], rec.PublicID, rec.AccountID, rec.UserID,
+		rec.CreatedAt, rec.LastSeenAt, rec.LastFullSignIn, rec.UserAgent,
+		rec.Rotation.CurrentID, rec.Rotation.CurrentAt)
+	return err
+}
+
+// Check returns the session for plainSessionID. Missing records, account or
+// user mismatch, idle or absolute timeout, and a disabled principal are
+// ErrNoSession. A PrincipalStatus error is returned as-is so callers can fail
+// closed. Query failures are not converted to ErrNoSession.
+func (s *Store) Check(ctx context.Context, plainSessionID, accountID, userID string) (*auth.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	hash := hashSessionID(plainSessionID)
+	rec, err := s.loadLive(ctx, hash, accountID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if s.status != nil {
+		disabled, err := s.status.Disabled(ctx, accountID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if disabled {
+			return nil, auth.ErrNoSession
+		}
+		rec, err = s.loadLive(ctx, hash, accountID, userID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	now := s.clock.Now()
+	if now.Sub(rec.LastSeenAt) >= time.Minute {
+		_, err := s.pool.Exec(ctx, `
+			UPDATE sessions
+			SET last_seen_at = $2
+			WHERE id_hash = $1 AND last_seen_at <= $3
+		`, hash[:], now, now.Add(-time.Minute))
+		if err != nil {
+			return nil, errQueryFailed
+		}
+		rec.LastSeenAt = now
+	}
+	return rec, nil
+}
+
+func (s *Store) loadLive(ctx context.Context, hash [32]byte, accountID, userID string) (*auth.Session, error) {
+	rec, err := s.load(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	if rec.AccountID != accountID || rec.UserID != userID {
+		return nil, auth.ErrNoSession
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		if err := s.deleteHash(ctx, hash); err != nil {
+			return nil, err
+		}
+		return nil, auth.ErrNoSession
+	}
+	return rec, nil
+}
+
+func (s *Store) load(ctx context.Context, hash [32]byte) (*auth.Session, error) {
+	rec, err := scanSession(s.pool.QueryRow(ctx, selectSessionSQL, hash[:]))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, auth.ErrNoSession
+		}
+		if errors.Is(err, auth.ErrNoSession) {
+			return nil, err
+		}
+		return nil, errQueryFailed
+	}
+	return rec, nil
+}
+
+func (s *Store) deleteHash(ctx context.Context, hash [32]byte) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, hash[:]); err != nil {
+		return errQueryFailed
+	}
+	return nil
+}
+
+// Revoke deletes one session by plaintext ID. Unknown IDs succeed so logout
+// can still clear cookies.
+func (s *Store) Revoke(ctx context.Context, plainSessionID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.deleteHash(ctx, hashSessionID(plainSessionID))
+}
+
+// RevokeByPublicID deletes the session with publicID for this account/user.
+func (s *Store) RevokeByPublicID(ctx context.Context, accountID, userID, publicID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errUnimplemented
+}
+
+// RevokeAllForUser deletes every session for the account/user pair.
+func (s *Store) RevokeAllForUser(ctx context.Context, accountID, userID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errUnimplemented
+}
+
+// ListForUser returns listing DTOs for the user's sessions.
+func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]auth.SessionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errUnimplemented
+}
+
+// CompareRotation is one atomic SQL transaction: SELECT FOR UPDATE, apply
+// spec §10, UPDATE, COMMIT.
+func (s *Store) CompareRotation(ctx context.Context, plainSessionID, rid string) (auth.RotationOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	return auth.RotationOutcome{}, errUnimplemented
+}
+
+// AddChallenge stores a random single-use challenge on the session.
+func (s *Store) AddChallenge(ctx context.Context, plainSessionID string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", errUnimplemented
+}
+
+// ConsumeChallenge removes an unused, unexpired challenge.
+func (s *Store) ConsumeChallenge(ctx context.Context, plainSessionID, challenge string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errUnimplemented
+}
+
+// BindDevice stores publicKey and a new session_identifier.
+func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey []byte) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return "", errUnimplemented
+}
+
+const selectSessionSQL = `
+	SELECT id_hash, public_id, account_id, user_id,
+	       created_at, last_seen_at, last_full_sign_in_at, user_agent,
+	       current_rid, current_rid_at, previous_rid, previous_rid_until, pending_rid,
+	       device_pubkey, device_bound_at, device_session_identifier, challenges
+	FROM sessions
+	WHERE id_hash = $1
+`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSession(row rowScanner) (*auth.Session, error) {
+	var (
+		idHash        []byte
+		previousUntil *time.Time
+		pubkey        []byte
+		boundAt       *time.Time
+		challenges    []byte
+		rec           auth.Session
+	)
+	err := row.Scan(
+		&idHash, &rec.PublicID, &rec.AccountID, &rec.UserID,
+		&rec.CreatedAt, &rec.LastSeenAt, &rec.LastFullSignIn, &rec.UserAgent,
+		&rec.Rotation.CurrentID, &rec.Rotation.CurrentAt, &rec.Rotation.PreviousID, &previousUntil, &rec.Rotation.PendingID,
+		&pubkey, &boundAt, &rec.Device.Identifier, &challenges,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(idHash) != sha256.Size {
+		return nil, errQueryFailed
+	}
+	copy(rec.IDHash[:], idHash)
+	if previousUntil != nil {
+		rec.Rotation.PreviousUntil = *previousUntil
+	}
+	if len(pubkey) > 0 {
+		rec.Device.PublicKey = append([]byte(nil), pubkey...)
+	}
+	if boundAt != nil {
+		rec.Device.BoundAt = *boundAt
+	}
+	if len(challenges) > 0 {
+		var stored []storedChallenge
+		if err := json.Unmarshal(challenges, &stored); err != nil {
+			return nil, errQueryFailed
+		}
+		rec.Device.Challenges = fromStoredChallenges(stored)
+	}
+	return &rec, nil
+}
+
+type storedChallenge struct {
+	Value     string    `json:"value"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func fromStoredChallenges(in []storedChallenge) []auth.DeviceChallenge {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]auth.DeviceChallenge, len(in))
+	for i, ch := range in {
+		out[i] = auth.DeviceChallenge{Value: ch.Value, ExpiresAt: ch.ExpiresAt}
+	}
+	return out
+}
+
+func toStoredChallenges(in []auth.DeviceChallenge) []storedChallenge {
+	out := make([]storedChallenge, len(in))
+	for i, ch := range in {
+		out[i] = storedChallenge{Value: ch.Value, ExpiresAt: ch.ExpiresAt}
+	}
+	return out
+}
+
+func sessionTimedOut(rec *auth.Session, now time.Time, idle, absolute time.Duration) bool {
+	return now.Sub(rec.LastSeenAt) > idle || now.Sub(rec.CreatedAt) > absolute
+}
+
+func hashSessionID(plain string) [32]byte {
+	return sha256.Sum256([]byte(plain))
+}
+
+func cloneSession(s *auth.Session) *auth.Session {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Device.PublicKey != nil {
+		cp.Device.PublicKey = append([]byte(nil), s.Device.PublicKey...)
+	}
+	if s.Device.Challenges != nil {
+		cp.Device.Challenges = append([]auth.DeviceChallenge(nil), s.Device.Challenges...)
+	}
+	return &cp
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
