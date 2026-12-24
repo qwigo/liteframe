@@ -123,6 +123,7 @@ func TestAllowedDependencies(t *testing.T) {
 		{path: "github.com/golang-jwt/jwt/v5", min: "v5.4.0"},
 		{path: "github.com/coreos/go-oidc/v3", min: "v3.22.0"},
 		{path: "golang.org/x/oauth2", min: "v0.38.0"},
+		{path: "github.com/jackc/pgx/v5", min: "v5.13.0"},
 	}
 	allowed := make(map[string]string, len(floors))
 	for _, floor := range floors {
@@ -140,7 +141,7 @@ func TestAllowedDependencies(t *testing.T) {
 	t.Run("no extra direct requires", func(t *testing.T) {
 		for path := range direct {
 			if _, ok := allowed[path]; !ok {
-				t.Errorf("unexpected direct require %s (only jwt/v5, go-oidc/v3, and x/oauth2 are allowed)", path)
+				t.Errorf("unexpected direct require %s (only jwt/v5, go-oidc/v3, x/oauth2, and pgx/v5 are allowed)", path)
 			}
 		}
 	})

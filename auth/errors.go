@@ -14,6 +14,17 @@ var ErrNoSession = errors.New("auth: no session")
 
 var errAccountUserRequired = errors.New("auth: account id and user id are required")
 
+// ErrChallengeInvalid is returned by Store.ConsumeChallenge when the
+// challenge is missing, expired, empty, or already consumed.
+var ErrChallengeInvalid = errors.New("auth: challenge is invalid")
+
+// ErrDeviceKeyPresent is returned by Store.BindDevice when a public key is
+// already stored. The existing key is unchanged.
+var ErrDeviceKeyPresent = errors.New("auth: device key already stored")
+
+// ErrDeviceKeyRequired is returned by Store.BindDevice when publicKey is empty.
+var ErrDeviceKeyRequired = errors.New("auth: device public key is required")
+
 type invalidTokenError struct {
 	cause error
 }

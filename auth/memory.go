@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"errors"
 	"sync"
 	"time"
 )
@@ -317,9 +316,9 @@ const (
 	maxChallenges = 5
 )
 
-var errChallengeInvalid = errors.New("auth: challenge is invalid")
-var errDeviceKeyPresent = errors.New("auth: device key already stored")
-var errDeviceKeyRequired = errors.New("auth: device public key is required")
+var errChallengeInvalid = ErrChallengeInvalid
+var errDeviceKeyPresent = ErrDeviceKeyPresent
+var errDeviceKeyRequired = ErrDeviceKeyRequired
 
 // AddChallenge stores a random single-use challenge on the session.
 func (s *MemoryStore) AddChallenge(ctx context.Context, plainSessionID string) (string, error) {

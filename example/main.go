@@ -10,6 +10,7 @@
 //	LITEFRAME_SESSION_KEYS   JSON object of kid → standard-base64 secret
 //	                         (generate with: openssl rand -base64 32)
 //	LITEFRAME_DBSC           set to 1 to offer device-bound sessions (off by default)
+//	LITEFRAME_POSTGRES_DSN   optional Postgres URL; unset keeps MemoryStore
 //
 // Optional OAuth (omit to leave provider sign-in unconfigured):
 //
@@ -26,9 +27,11 @@
 // optional ID token claim; missing auth_time cannot satisfy reauth.
 //
 // MemoryStore is for tests and single-process development only. It cannot
-// provide atomicity across processes; use a Postgres or Redis Store in
-// production. MemoryLimiter is likewise in-process only; production hosts
-// that run more than one process must share failed-attempt counters.
+// provide atomicity across processes. Set LITEFRAME_POSTGRES_DSN to use
+// the Postgres store (hosts apply auth/postgres/schema.sql). Never print
+// the DSN. Redis is a later backend. MemoryLimiter is likewise in-process
+// only; production hosts that run more than one process must share
+// failed-attempt counters.
 // Missing or invalid settings are fatal: the process must not start with
 // a half-configured service.
 //
@@ -57,6 +60,7 @@ import (
 	"time"
 
 	"github.com/qwigo/liteframe/auth"
+	"github.com/qwigo/liteframe/auth/postgres"
 )
 
 func main() {
@@ -75,8 +79,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// MemoryStore is for tests and single-process development only.
-	store := auth.NewMemoryStore(nil, 0, 0, nil)
+	store, err := sessionStore(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	authn := &auth.Authenticator{
 		Tokens:   svc,
@@ -190,6 +196,14 @@ func registerOAuth(mux *http.ServeMux, authn *auth.Authenticator) error {
 	mux.Handle("GET /oauth/{provider}/callback", oauth.CallbackHandler())
 	mux.Handle("POST /oauth/link", authn.RequireLogin(authn.RequireRecentAuth(0, oauth.LinkHandler())))
 	return nil
+}
+
+func sessionStore(ctx context.Context) (auth.Store, error) {
+	dsn := os.Getenv("LITEFRAME_POSTGRES_DSN")
+	if dsn == "" {
+		return auth.NewMemoryStore(nil, 0, 0, nil), nil
+	}
+	return postgres.Open(ctx, dsn, nil, 0, 0, nil)
 }
 
 func parseSessionKeys(raw string) (map[string]string, error) {
