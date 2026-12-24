@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"sync"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/qwigo/liteframe/auth"
+	"github.com/qwigo/liteframe/auth/storetest"
 )
 
 var _ auth.Store = (*Store)(nil)
@@ -307,6 +310,163 @@ func TestListOmitsExpired(t *testing.T) {
 	}
 }
 
+func TestStoreContract(t *testing.T) {
+	storetest.Run(t, func(t *testing.T, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) auth.Store {
+		t.Helper()
+		return openTestStore(t, clk, idle, absolute, status)
+	})
+}
+
+func TestCompareRotationPendingPromoteRace(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	clock := &auth.FakeClock{}
+	clock.Set(t0)
+	schema := createTestSchema(t)
+	store := openOnSchema(t, schema, clock, 0, 0, nil)
+
+	plain, rec, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCurrent := rec.Rotation.CurrentID
+	clock.Advance(auth.RotationInterval)
+	issued, err := store.CompareRotation(ctx, plain, oldCurrent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !issued.IssuePendingToken || issued.PendingRID == "" {
+		t.Fatalf("pending not issued: %+v", issued)
+	}
+	pending := issued.PendingRID
+
+	a := openOnSchema(t, schema, clock, 0, 0, nil)
+	b := openOnSchema(t, schema, clock, 0, 0, nil)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	type result struct {
+		out auth.RotationOutcome
+		err error
+	}
+	ch := make(chan result, 2)
+	for _, s := range []*Store{a, b} {
+		s := s
+		go func() {
+			defer wg.Done()
+			out, err := s.CompareRotation(ctx, plain, pending)
+			ch <- result{out: out, err: err}
+		}()
+	}
+	wg.Wait()
+	close(ch)
+
+	var accepted int
+	for r := range ch {
+		if r.err != nil {
+			t.Fatalf("CompareRotation race error = %v", r.err)
+		}
+		if r.out.Status == auth.RotationAccepted {
+			accepted++
+		}
+	}
+	if accepted < 1 {
+		t.Fatal("expected at least one accepted promote")
+	}
+
+	got, err := store.Check(ctx, plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rotation.CurrentID != pending {
+		t.Fatalf("CurrentID = %q, want pending %q", got.Rotation.CurrentID, pending)
+	}
+	if got.Rotation.PendingID != "" {
+		t.Fatalf("PendingID = %q, want empty", got.Rotation.PendingID)
+	}
+	if got.Rotation.PreviousID != oldCurrent {
+		t.Fatalf("PreviousID = %q, want old current %q (double promote?)", got.Rotation.PreviousID, oldCurrent)
+	}
+}
+
+func TestConsumeChallengeRace(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	schema := createTestSchema(t)
+	store := openOnSchema(t, schema, clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := store.AddChallenge(ctx, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := openOnSchema(t, schema, clock, 0, 0, nil)
+	b := openOnSchema(t, schema, clock, 0, 0, nil)
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, s := range []*Store{a, b} {
+		s := s
+		go func() {
+			defer wg.Done()
+			errs <- s.ConsumeChallenge(ctx, plain, challenge)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var ok, fail int
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, auth.ErrChallengeInvalid):
+			fail++
+		default:
+			t.Fatalf("ConsumeChallenge race error = %v", err)
+		}
+	}
+	if ok != 1 || fail != 1 {
+		t.Fatalf("consume race ok=%d fail=%d, want 1 success and 1 ErrChallengeInvalid", ok, fail)
+	}
+}
+
+func TestBindDeviceRefusesReplace(t *testing.T) {
+	ctx := context.Background()
+	clock := &auth.FakeClock{}
+	clock.Set(time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC))
+	store := openTestStore(t, clock, 0, 0, nil)
+	plain, _, err := store.Create(ctx, auth.CreateSession{AccountID: "acct_1", UserID: "user_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key1 := []byte{1, 2, 3, 4}
+	id, err := store.BindDevice(ctx, plain, key1)
+	if err != nil {
+		t.Fatalf("first BindDevice error = %v", err)
+	}
+	if id == "" || id == plain {
+		t.Fatalf("identifier = %q, want a distinct non-empty value", id)
+	}
+	_, err = store.BindDevice(ctx, plain, []byte{9, 9, 9})
+	if !errors.Is(err, auth.ErrDeviceKeyPresent) {
+		t.Fatalf("second BindDevice error = %v, want ErrDeviceKeyPresent", err)
+	}
+	got, err := store.Check(ctx, plain, "acct_1", "user_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Device.PublicKey) != string(key1) {
+		t.Fatalf("stored key replaced: %v", got.Device.PublicKey)
+	}
+	if got.Device.Identifier != id {
+		t.Fatalf("identifier changed: %q vs %q", got.Device.Identifier, id)
+	}
+}
+
 func TestCreateRejectsEmptyIDs(t *testing.T) {
 	ctx := context.Background()
 	clock := &auth.FakeClock{}
@@ -323,10 +483,15 @@ func TestCreateRejectsEmptyIDs(t *testing.T) {
 
 func openTestStore(t *testing.T, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) *Store {
 	t.Helper()
-	dsn := dsnOrSkip(t)
-	ctx := context.Background()
-	schema := uniqueSchema(t)
+	schema := createTestSchema(t)
+	return openOnSchema(t, schema, clk, idle, absolute, status)
+}
 
+func createTestSchema(t *testing.T) string {
+	t.Helper()
+	dsn := dsnOrSkip(t)
+	schema := uniqueSchema(t)
+	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatal("connect failed")
@@ -337,18 +502,26 @@ func openTestStore(t *testing.T, clk auth.Clock, idle, absolute time.Duration, s
 		_ = conn.Close(ctx)
 		t.Fatalf("CREATE SCHEMA: %v", err)
 	}
+	if _, err := conn.Exec(ctx, "SET search_path TO "+ident); err != nil {
+		_ = conn.Close(ctx)
+		t.Fatalf("SET search_path: %v", err)
+	}
+	if _, err := conn.Exec(ctx, schemaSQL); err != nil {
+		_ = conn.Close(ctx)
+		t.Fatalf("apply schema.sql: %v", err)
+	}
 	t.Cleanup(func() {
 		_, _ = conn.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+ident+" CASCADE")
 		_ = conn.Close(context.Background())
 	})
+	return schema
+}
 
-	store, err := open(ctx, dsn, schema, clk, idle, absolute, status)
+func openOnSchema(t *testing.T, schema string, clk auth.Clock, idle, absolute time.Duration, status auth.PrincipalStatus) *Store {
+	t.Helper()
+	store, err := open(context.Background(), dsnOrSkip(t), schema, clk, idle, absolute, status)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
-	}
-	if err := store.ApplySchema(ctx); err != nil {
-		store.Close()
-		t.Fatalf("ApplySchema: %v", err)
 	}
 	t.Cleanup(func() { store.Close() })
 	return store

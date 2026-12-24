@@ -25,7 +25,6 @@ const (
 var (
 	errDSNRequired    = errors.New("auth/postgres: DSN is required")
 	errConnectFailed  = errors.New("auth/postgres: connect failed")
-	errUnimplemented  = errors.New("auth/postgres: not implemented")
 	errAccountUserReq = errors.New("auth: account id and user id are required")
 	errSchemaApply    = errors.New("auth/postgres: apply schema failed")
 	errQueryFailed    = errors.New("auth/postgres: query failed")
@@ -348,12 +347,86 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 }
 
 // CompareRotation is one atomic SQL transaction: SELECT FOR UPDATE, apply
-// spec §10, UPDATE, COMMIT.
+// spec §10, UPDATE, COMMIT. Two app processes cannot both promote the same
+// pending rid.
 func (s *Store) CompareRotation(ctx context.Context, plainSessionID, rid string) (auth.RotationOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return auth.RotationOutcome{}, err
 	}
-	return auth.RotationOutcome{}, errUnimplemented
+	hash := hashSessionID(plainSessionID)
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	rec, err := s.loadForUpdate(ctx, tx, hash)
+	if err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		if err := deleteHashTx(ctx, tx, hash); err != nil {
+			return auth.RotationOutcome{}, err
+		}
+		if err := commit(ctx, tx, &committed); err != nil {
+			return auth.RotationOutcome{}, err
+		}
+		return auth.RotationOutcome{}, auth.ErrNoSession
+	}
+
+	out, drop := applyRotation(rec, rid, now)
+	if drop {
+		if err := deleteHashTx(ctx, tx, hash); err != nil {
+			return auth.RotationOutcome{}, err
+		}
+		if err := commit(ctx, tx, &committed); err != nil {
+			return auth.RotationOutcome{}, err
+		}
+		return out, nil
+	}
+	if err := updateRotationTx(ctx, tx, rec); err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	if err := commit(ctx, tx, &committed); err != nil {
+		return auth.RotationOutcome{}, err
+	}
+	return out, nil
+}
+
+func applyRotation(rec *auth.Session, rid string, now time.Time) (auth.RotationOutcome, bool) {
+	switch {
+	case rid == rec.Rotation.CurrentID:
+		out := auth.RotationOutcome{Status: auth.RotationAccepted}
+		if rec.Rotation.PendingID != "" {
+			out.IssuePendingToken = true
+			out.PendingRID = rec.Rotation.PendingID
+			return out, false
+		}
+		if now.Sub(rec.Rotation.CurrentAt) >= auth.RotationInterval {
+			pending := rand.Text()
+			rec.Rotation.PendingID = pending
+			out.IssuePendingToken = true
+			out.PendingRID = pending
+		}
+		return out, false
+	case rec.Rotation.PendingID != "" && rid == rec.Rotation.PendingID:
+		rec.Rotation.PreviousID = rec.Rotation.CurrentID
+		rec.Rotation.PreviousUntil = now.Add(auth.PreviousRIDWindow)
+		rec.Rotation.CurrentID = rec.Rotation.PendingID
+		rec.Rotation.CurrentAt = now
+		rec.Rotation.PendingID = ""
+		return auth.RotationOutcome{Status: auth.RotationAccepted}, false
+	case rec.Rotation.PreviousID != "" && rid == rec.Rotation.PreviousID && !now.After(rec.Rotation.PreviousUntil):
+		return auth.RotationOutcome{Status: auth.RotationAccepted}, false
+	default:
+		return auth.RotationOutcome{Status: auth.RotationReuse}, true
+	}
 }
 
 // AddChallenge stores a random single-use challenge on the session.
@@ -361,23 +434,257 @@ func (s *Store) AddChallenge(ctx context.Context, plainSessionID string) (string
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "", errUnimplemented
+	hash := hashSessionID(plainSessionID)
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	rec, err := s.loadForUpdate(ctx, tx, hash)
+	if err != nil {
+		return "", err
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		if err := deleteHashTx(ctx, tx, hash); err != nil {
+			return "", err
+		}
+		if err := commit(ctx, tx, &committed); err != nil {
+			return "", err
+		}
+		return "", auth.ErrNoSession
+	}
+	ch := rand.Text()
+	rec.Device.Challenges = append(rec.Device.Challenges, auth.DeviceChallenge{
+		Value:     ch,
+		ExpiresAt: now.Add(challengeTTL),
+	})
+	rec.Device.Challenges = pruneChallenges(rec.Device.Challenges, now)
+	if err := updateChallengesTx(ctx, tx, hash, rec.Device.Challenges); err != nil {
+		return "", err
+	}
+	if err := commit(ctx, tx, &committed); err != nil {
+		return "", err
+	}
+	return ch, nil
 }
 
-// ConsumeChallenge removes an unused, unexpired challenge.
+// ConsumeChallenge removes an unused, unexpired challenge. Replay and
+// expiry fail without affecting other live challenges. Two processes
+// cannot both consume the same value.
 func (s *Store) ConsumeChallenge(ctx context.Context, plainSessionID, challenge string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return errUnimplemented
+	if challenge == "" {
+		return auth.ErrChallengeInvalid
+	}
+	hash := hashSessionID(plainSessionID)
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	rec, err := s.loadForUpdate(ctx, tx, hash)
+	if err != nil {
+		return err
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		if err := deleteHashTx(ctx, tx, hash); err != nil {
+			return err
+		}
+		if err := commit(ctx, tx, &committed); err != nil {
+			return err
+		}
+		return auth.ErrNoSession
+	}
+	found := false
+	expired := false
+	kept := rec.Device.Challenges[:0]
+	for _, ch := range rec.Device.Challenges {
+		if ch.Value != challenge {
+			kept = append(kept, ch)
+			continue
+		}
+		found = true
+		if !now.Before(ch.ExpiresAt) {
+			expired = true
+		}
+	}
+	if !found {
+		if err := commit(ctx, tx, &committed); err != nil {
+			return err
+		}
+		return auth.ErrChallengeInvalid
+	}
+	rec.Device.Challenges = kept
+	if err := updateChallengesTx(ctx, tx, hash, rec.Device.Challenges); err != nil {
+		return err
+	}
+	if err := commit(ctx, tx, &committed); err != nil {
+		return err
+	}
+	if expired {
+		return auth.ErrChallengeInvalid
+	}
+	return nil
 }
 
-// BindDevice stores publicKey and a new session_identifier.
+// BindDevice stores publicKey and a new session_identifier. A second
+// call with any key fails and leaves the stored key unchanged.
 func (s *Store) BindDevice(ctx context.Context, plainSessionID string, publicKey []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return "", errUnimplemented
+	if len(publicKey) == 0 {
+		return "", auth.ErrDeviceKeyRequired
+	}
+	hash := hashSessionID(plainSessionID)
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	rec, err := s.loadForUpdate(ctx, tx, hash)
+	if err != nil {
+		return "", err
+	}
+	now := s.clock.Now()
+	if sessionTimedOut(rec, now, s.idle, s.absolute) {
+		if err := deleteHashTx(ctx, tx, hash); err != nil {
+			return "", err
+		}
+		if err := commit(ctx, tx, &committed); err != nil {
+			return "", err
+		}
+		return "", auth.ErrNoSession
+	}
+	if len(rec.Device.PublicKey) > 0 {
+		if err := commit(ctx, tx, &committed); err != nil {
+			return "", err
+		}
+		return rec.Device.Identifier, auth.ErrDeviceKeyPresent
+	}
+	id := rand.Text()
+	for id == plainSessionID || id == rec.PublicID {
+		id = rand.Text()
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE sessions
+		SET device_pubkey = $2, device_bound_at = $3, device_session_identifier = $4
+		WHERE id_hash = $1 AND device_pubkey IS NULL
+	`, hash[:], publicKey, now, id)
+	if err != nil {
+		return "", errQueryFailed
+	}
+	if tag.RowsAffected() == 0 {
+		if err := commit(ctx, tx, &committed); err != nil {
+			return "", err
+		}
+		return rec.Device.Identifier, auth.ErrDeviceKeyPresent
+	}
+	if err := commit(ctx, tx, &committed); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *Store) begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, errQueryFailed
+	}
+	return tx, nil
+}
+
+func commit(ctx context.Context, tx pgx.Tx, committed *bool) error {
+	if err := tx.Commit(ctx); err != nil {
+		return errQueryFailed
+	}
+	*committed = true
+	return nil
+}
+
+func (s *Store) loadForUpdate(ctx context.Context, tx pgx.Tx, hash [32]byte) (*auth.Session, error) {
+	rec, err := scanSession(tx.QueryRow(ctx, selectSessionSQL+` FOR UPDATE`, hash[:]))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, auth.ErrNoSession
+		}
+		if errors.Is(err, auth.ErrNoSession) {
+			return nil, err
+		}
+		return nil, errQueryFailed
+	}
+	return rec, nil
+}
+
+func deleteHashTx(ctx context.Context, tx pgx.Tx, hash [32]byte) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE id_hash = $1`, hash[:]); err != nil {
+		return errQueryFailed
+	}
+	return nil
+}
+
+func updateRotationTx(ctx context.Context, tx pgx.Tx, rec *auth.Session) error {
+	var previousUntil any
+	if !rec.Rotation.PreviousUntil.IsZero() {
+		previousUntil = rec.Rotation.PreviousUntil
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE sessions
+		SET current_rid = $2,
+		    current_rid_at = $3,
+		    previous_rid = $4,
+		    previous_rid_until = $5,
+		    pending_rid = $6
+		WHERE id_hash = $1
+	`, rec.IDHash[:], rec.Rotation.CurrentID, rec.Rotation.CurrentAt,
+		rec.Rotation.PreviousID, previousUntil, rec.Rotation.PendingID)
+	if err != nil {
+		return errQueryFailed
+	}
+	return nil
+}
+
+func updateChallengesTx(ctx context.Context, tx pgx.Tx, hash [32]byte, challenges []auth.DeviceChallenge) error {
+	raw, err := json.Marshal(toStoredChallenges(challenges))
+	if err != nil {
+		return errQueryFailed
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET challenges = $2 WHERE id_hash = $1`, hash[:], raw); err != nil {
+		return errQueryFailed
+	}
+	return nil
+}
+
+func pruneChallenges(in []auth.DeviceChallenge, now time.Time) []auth.DeviceChallenge {
+	var live []auth.DeviceChallenge
+	for _, ch := range in {
+		if now.Before(ch.ExpiresAt) {
+			live = append(live, ch)
+		}
+	}
+	if len(live) > maxChallenges {
+		live = append([]auth.DeviceChallenge(nil), live[len(live)-maxChallenges:]...)
+	}
+	return live
 }
 
 const selectSessionSQL = `
