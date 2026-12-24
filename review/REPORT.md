@@ -417,3 +417,80 @@ Live sources (not memory):
 | `TestPoC_MemoryLimiterKeepsDistinctKeys` | documents F10 |
 
 PoCs use only the public `auth` API (`NewTokenService`, `Authenticator` handlers, `Store`, `Protect`, `SafeNext`, `NewOAuth`, Postgres/Redis `Open`). They do not import `auth` internal test hooks.
+
+---
+
+## Re-review (commit 6)
+
+Independent re-review of fixer commit `573ab235311de8f5a3874e902661323c2afdaf04` on top of review commit `b419eaf5a5f3a34cf38a0e06f6269d8f990be682`. Production diffs were read in `auth/` (no `example/` changes). Existing `auth/*_test.go` files and fixer notes were not treated as proof. This section does not claim the code is complete beyond these checks.
+
+Commands on this head (Postgres 16 + Redis 7, env names only): `go build ./...` pass; `go vet ./...` pass; `go test -race ./...` pass (`auth`, `auth/postgres`, `auth/redis`, `example`, `review`); `govulncheck ./...` (govulncheck v1.11.0, Go 1.27.5, vuln DB 2026-12-16) **No vulnerabilities found.**
+
+`go test -tags review ./review`: F1/F2/F8 PoCs now **pass**. F3/F4 PoCs **fail** with “this finding is gone” (inverted assertions; production matches the intended fix). F5 still **fails** as an open Low. New PoCs F13–F15 fail to demonstrate remaining issues.
+
+### F1–F12
+
+| ID | Status | File:line | Notes |
+|---|---|---|---|
+| F1 | **Fixed** (colon collision) | `auth/redis/store.go:546–549` | `userKey` hex-encodes each id. `TestFinding_RedisUserKeyColonCollision` passes. Lua `deleteScript` / `revokeByPublicScript` still concatenate plaintext ids (`auth/redis/lua.go:34`, `auth/redis/lua.go:58`) — see F13/F14. |
+| F2 | **Fixed** | `auth/ratelimit.go:33–36`, `auth/ratelimit.go:92–104`, `auth/login.go:79–97`, `auth/reauth.go:93–108` | `Allow` increments `pending`; `Record`/`Release` consume it. Login/reauth `defer` Release unless `counted`. 40 concurrent wrong passwords: PoC now passes (≤10 × 401). Successful logins Release (`TestAttempt_SuccessfulLoginsReleaseLimiter`). Custom `FailedAttemptLimiter` must implement `Release`; a no-op `Release` plus non-reserving `Allow` would restore the race (no shipped second implementation). |
+| F3 | **Fixed** | `auth/login.go:229–246` | Logout iterates distinct cookie values and revokes each valid JWT. `TestFinding_LogoutSkipsRevokeOnDuplicateCookies` fatals “this finding is gone”. |
+| F4 | **Fixed** (shipped store) | `auth/identity.go:154`, `auth/identity.go:164–180`, `auth/oauth.go:314–321` | `Consume` requires `browserFlowID == FlowID` (empty is not a wildcard). `BindFlow` at OAuth start when the store implements `InvitationFlowBinder`. `TestFinding_InvitationNotBoundToOAuthTx` fatals “this finding is gone”. Host `InvitationStore` values that do **not** implement `InvitationFlowBinder` still will not bind; that is host duty. |
+| F5 | **Justification accepted** | `auth/ratelimit.go:153–155` | Plus-aliases are mailbox-provider specific, not RFC 5321. IP bucket still applies. PoC still fails as expected. |
+| F6 | **Justification accepted** | `auth/login.go:121–124`, `auth/middleware.go:31–33` | Nil limiter is the documented test zero value; `example/main.go` sets `NewMemoryLimiter`. Residual: a host that omits Limiter has no lockout. |
+| F7 | **Justification accepted** | `auth/ratelimit.go:41–43`, `auth/oauth_flow.go:40–41` | Process-local limiter/flows remain a documented gap. No Redis limiter was added. |
+| F8 | **Fixed** | `auth/headers.go:21–27`, `auth/headers.go:39–65` | `pinnedHeaderWriter` re-applies CSP on `WriteHeader`/`Write`/`Flush` and after `ServeHTTP`. `TestFinding_HandlerCanOverwriteCSP` passes. New Low F15: writer is not an `http.Hijacker`. |
+| F9 | **Justification accepted** | `auth/postgres/schema.sql:5–8` | RLS remains a host GUC duty; Go queries still filter `account_id`. |
+| F10 | **Justification accepted** | `auth/ratelimit.go:47–51` | Unbounded maps are the documented memory/dev backends. |
+| F11 | **Justification accepted** | `auth/oauth.go:262–326` | GET start/callback match the spec mount; cookie/PKCE/state/nonce still required. |
+| F12 | **Justification accepted** | `auth/oauth.go:575–577` | Hosts must wrap `LinkHandler`; `example/main.go` does. |
+
+### New findings from the fixes
+
+#### F13 — Medium — `RevokeAllForUser` does not read pre-hex Redis user indexes
+
+- **File:** `auth/redis/store.go:546–549` used from `auth/redis/store.go:293`; no dual-read of `prefix:user:`+account+`:`+user
+- **Attack / upgrade:** Sessions created before this hex change live in the plaintext user set. After deploy, `RevokeAllForUser` (password change / sign-out-all) SMEMBERS only the hex key. The old session blob remains; `Check` by cookie still succeeds.
+- **Repro:** `TestFinding_RedisRevokeAllMissesLegacyPlainUserKey`
+- **Not documented** in `auth/redis` package comment or schema.
+
+#### F14 — Low — `Revoke` Lua SREM still uses plaintext `account:user`
+
+- **File:** `auth/redis/lua.go:34`, `auth/redis/lua.go:58`
+- **Effect:** `Create` SADDs the hex user key (`KEYS[2]`). `deleteScript` SREMs `ARGV[1] .. ':user:' .. rec.account_id .. ':' .. rec.user_id`. After `Store.Revoke`, the session blob is gone (`Check` → `ErrNoSession`) but the hash remains in the hex set.
+- **Repro:** `TestFinding_RedisRevokeLeavesHexUserIndex`
+- **Access:** listing skips missing blobs; this is an index leak / extra SMEMBERS work, not a live session.
+
+#### F15 — Low — `pinnedHeaderWriter` is not an `http.Hijacker`
+
+- **File:** `auth/headers.go:30–57`
+- **Effect:** `Protect` wraps the whole mux with `SecurityHeaders`. Inner handlers that type-assert `http.Hijacker` (WebSockets) fail even when the underlying writer supports Hijack. `Unwrap` is implemented for `ResponseController`.
+- **Repro:** `TestFinding_SecurityHeadersHidesHijacker`
+
+### F2 specifics (reservation leaks / custom limiter)
+
+- Panic or 503 after both `Allow`s: `defer` Releases both keys (`auth/login.go:90–97`).
+- Account `Allow` ok, IP `Allow` false: explicit `releaseKey(acctKey)` (`auth/login.go:84–88`).
+- Success path: `counted` stays false → Release (not counted as failures).
+- `Record` after `Allow` calls `takePending` then appends one timestamp — not double-counted on the MemoryLimiter path.
+- `Limiter == nil`: `allowKey`/`recordKey`/`releaseKey` no-ops (F6).
+- Interface now requires `Release`. A host limiter that implements `Release` as a no-op and does not reserve in `Allow` can still exceed the cap. Only `MemoryLimiter` ships.
+
+### Critical / High remaining
+
+**None.** F1 (cross-principal Redis revoke) and F2 (concurrent account cap) are closed on this tree. F13 is Medium (upgrade / leftover index), not a remaining cross-tenant collision.
+
+### PoC index updates (this commit)
+
+| Test | Kind after commit 5 |
+|---|---|
+| `TestFinding_RedisUserKeyColonCollision` | **passes** — F1 collision gone |
+| `TestFinding_ConcurrentFailuresBypassAccountLimit` | **passes** — F2 gone |
+| `TestFinding_HandlerCanOverwriteCSP` | **passes** — F8 gone |
+| `TestFinding_LogoutSkipsRevokeOnDuplicateCookies` | inverted fail — F3 gone |
+| `TestFinding_InvitationNotBoundToOAuthTx` | inverted fail — F4 gone |
+| `TestFinding_EmailAliasBypassesAccountBucket` | still fails — F5 kept |
+| `TestAttempt_SuccessfulLoginsReleaseLimiter` | blocked (no leak on success) |
+| `TestFinding_RedisRevokeAllMissesLegacyPlainUserKey` | **fails** — F13 |
+| `TestFinding_RedisRevokeLeavesHexUserIndex` | **fails** — F14 |
+| `TestFinding_SecurityHeadersHidesHijacker` | **fails** — F15 |
