@@ -26,6 +26,9 @@ func TestExampleSourceHasNoSecrets(t *testing.T) {
 	if strings.Contains(src, "GOCSPX-") {
 		t.Fatal("example source contains a Google client secret prefix")
 	}
+	if strings.Contains(src, "postgres://") {
+		t.Fatal("example source contains a Postgres URL")
+	}
 }
 
 func TestReadmeHostCSPDuties(t *testing.T) {
@@ -49,6 +52,26 @@ func TestReadmeHostCSPDuties(t *testing.T) {
 		if !strings.Contains(src, want) {
 			t.Fatalf("README.md missing %q", want)
 		}
+	}
+}
+
+func TestReadmeDocumentsPostgresStore(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(data)
+	for _, want := range []string{
+		"LITEFRAME_POSTGRES_DSN",
+		"MemoryStore",
+		"auth/postgres",
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("README.md missing %q", want)
+		}
+	}
+	if strings.Contains(src, "postgres://") {
+		t.Fatal("README.md must not contain a Postgres URL")
 	}
 }
 
@@ -76,6 +99,7 @@ func TestExampleDocumentsEnvVars(t *testing.T) {
 		"LITEFRAME_ISSUER",
 		"LITEFRAME_ACTIVE_KID",
 		"LITEFRAME_SESSION_KEYS",
+		"LITEFRAME_POSTGRES_DSN",
 		"LITEFRAME_DBSC",
 		"DBSCRegisterHandler",
 		"DBSCRefreshHandler",
