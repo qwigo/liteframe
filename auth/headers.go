@@ -1,6 +1,13 @@
 package auth
 
-import "net/http"
+import (
+	"bufio"
+	"errors"
+	"net"
+	"net/http"
+)
+
+var errHijackUnsupported = errors.New("auth: hijack not supported")
 
 // ContentSecurityPolicy is the spec §14 CSP. Hosts must not loosen
 // script-src or style-src, and must not add script nonces (HTMX can
@@ -22,7 +29,11 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pw := &pinnedHeaderWriter{ResponseWriter: w, pinned: securityHeaderValues}
 		pw.apply()
-		next.ServeHTTP(pw, r)
+		var out http.ResponseWriter = pw
+		if _, ok := w.(http.Hijacker); ok {
+			out = &pinnedHijackWriter{pinnedHeaderWriter: pw}
+		}
+		next.ServeHTTP(out, r)
 		pw.apply()
 	})
 }
@@ -62,6 +73,21 @@ func (w *pinnedHeaderWriter) apply() {
 	for k, v := range w.pinned {
 		h.Set(k, v)
 	}
+}
+
+// pinnedHijackWriter is used when the underlying writer is an http.Hijacker
+// so WebSocket (and similar) handlers still type-assert successfully.
+type pinnedHijackWriter struct {
+	*pinnedHeaderWriter
+}
+
+func (w *pinnedHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.apply()
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errHijackUnsupported
+	}
+	return h.Hijack()
 }
 
 // HTMXConfigJSON is the HTMX 2 settings object the spec requires.

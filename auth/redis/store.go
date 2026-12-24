@@ -1,6 +1,10 @@
 // Package redis implements auth.Store on Redis using go-redis.
 // Connection settings come from the URL passed to Open; there is no default.
 // Keys use SHA-256 of the session ID, never the plaintext ID.
+//
+// The per-user index key hex-encodes account and user ids. RevokeAllForUser
+// and ListForUser also read the older plaintext `prefix:user:account:user`
+// key so sessions created before that encoding change are still signed out.
 package redis
 
 import (
@@ -290,9 +294,10 @@ func (s *Store) RevokeAllForUser(ctx context.Context, accountID, userID string) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := revokeAllScript.Run(ctx, s.client, []string{s.userKey(accountID, userID)}, s.prefix).Err()
-	if err != nil {
-		return mapStoreErr(err)
+	for _, key := range []string{s.userKey(accountID, userID), s.legacyUserKey(accountID, userID)} {
+		if err := revokeAllScript.Run(ctx, s.client, []string{key}, s.prefix, accountID, userID).Err(); err != nil {
+			return mapStoreErr(err)
+		}
 	}
 	return nil
 }
@@ -303,9 +308,9 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	members, err := s.client.SMembers(ctx, s.userKey(accountID, userID)).Result()
+	members, err := s.membersUserIndexes(ctx, accountID, userID)
 	if err != nil {
-		return nil, mapStoreErr(err)
+		return nil, err
 	}
 	now := s.clock.Now()
 	out := []auth.SessionInfo{}
@@ -317,12 +322,15 @@ func (s *Store) ListForUser(ctx context.Context, accountID, userID string) ([]au
 		rec, err := s.load(ctx, hash)
 		if err != nil {
 			if errors.Is(err, auth.ErrNoSession) {
-				if err := s.client.SRem(ctx, s.userKey(accountID, userID), hashHex).Err(); err != nil {
-					return nil, mapStoreErr(err)
+				if err := s.sremUserIndexes(ctx, accountID, userID, hashHex); err != nil {
+					return nil, err
 				}
 				continue
 			}
 			return nil, err
+		}
+		if rec.AccountID != accountID || rec.UserID != userID {
+			continue
 		}
 		if sessionTimedOut(rec, now, s.idle, s.absolute) {
 			if err := s.deleteHash(ctx, hash); err != nil {
@@ -547,6 +555,40 @@ func (s *Store) userKey(accountID, userID string) string {
 	// Hex-encode each id so ':' (or any other byte) in account or user
 	// cannot alias another principal's index key.
 	return s.prefix + ":user:" + hex.EncodeToString([]byte(accountID)) + ":" + hex.EncodeToString([]byte(userID))
+}
+
+// legacyUserKey is the pre-hex index used before account and user ids
+// were encoded. RevokeAllForUser still wipes this key.
+func (s *Store) legacyUserKey(accountID, userID string) string {
+	return s.prefix + ":user:" + accountID + ":" + userID
+}
+
+func (s *Store) membersUserIndexes(ctx context.Context, accountID, userID string) ([]string, error) {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, key := range []string{s.userKey(accountID, userID), s.legacyUserKey(accountID, userID)} {
+		members, err := s.client.SMembers(ctx, key).Result()
+		if err != nil {
+			return nil, mapStoreErr(err)
+		}
+		for _, m := range members {
+			if _, ok := seen[m]; ok {
+				continue
+			}
+			seen[m] = struct{}{}
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) sremUserIndexes(ctx context.Context, accountID, userID, hashHex string) error {
+	for _, key := range []string{s.userKey(accountID, userID), s.legacyUserKey(accountID, userID)} {
+		if err := s.client.SRem(ctx, key, hashHex).Err(); err != nil {
+			return mapStoreErr(err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) publicIndexKey(publicID string) string {

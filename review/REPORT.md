@@ -494,3 +494,15 @@ Commands on this head (Postgres 16 + Redis 7, env names only): `go build ./...` 
 | `TestFinding_RedisRevokeAllMissesLegacyPlainUserKey` | **fails** — F13 |
 | `TestFinding_RedisRevokeLeavesHexUserIndex` | **fails** — F14 |
 | `TestFinding_SecurityHeadersHidesHijacker` | **fails** — F15 |
+
+---
+
+## Fixer notes (F13–F15)
+
+Not a re-review. The re-review section above is unchanged. This records what the fixer did for the three issues introduced by the hex user-index and header-pin changes.
+
+| ID | Action |
+|---|---|
+| F13 | **Fixed.** `RevokeAllForUser` wipes the hex user set and the pre-hex `prefix:user:account:user` set (separate single-key EVALs). Members are deleted only when the session blob's account/user match, so a colliding pre-hex key does not sign out another principal. `ListForUser` also reads both indexes. Regression: `TestRevokeAllForUserRevokesLegacyPlainIndex`, `TestRevokeAllLegacyIndexDoesNotCrossRevokeColonPair`. |
+| F14 | **Fixed.** `deleteScript`, `revokeByPublicScript`, and `drop_session` (rotation, challenges, bind-device) SREM the hex-encoded user index (same encoding as `userKey` / Create) and also SREM the legacy plaintext key. Regression: `TestRevokeRemovesHexUserIndexMember`, `TestRevokeByPublicIDRemovesHexUserIndexMember`. |
+| F15 | **Fixed.** When the underlying writer is an `http.Hijacker`, `SecurityHeaders` wraps with `pinnedHijackWriter`, which applies pinned headers and forwards `Hijack`. A non-hijacking writer is not advertised as a Hijacker. Regression: `TestSecurityHeadersForwardsHijacker`, `TestSecurityHeadersHidesHijackerWhenInnerLacksIt`. |
